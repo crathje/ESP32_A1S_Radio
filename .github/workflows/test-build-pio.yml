@@ -16,15 +16,16 @@ jobs:
         echo "git_sha_short=${GITHUB_SHA::8}" >> "$GITHUB_ENV"
         echo "git_branch=$(echo ${GITHUB_REF#refs/heads/})" >> "$GITHUB_ENV"
         echo "git_commit_time=$(git show -s --date=iso --format=%ci ${GITHUB_SHA})" >> "$GITHUB_ENV"
+        echo "build_date=$(date -u +'%Y-%m-%d')" >> "$GITHUB_ENV"
     - name: Cache pip
-      uses: actions/cache@v2
+      uses: actions/cache@v4
       with:
         path: ~/.cache/pip
         key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
         restore-keys: |
           ${{ runner.os }}-pip-
     - name: Cache PlatformIO
-      uses: actions/cache@v2
+      uses: actions/cache@v4
       with:
         path: ~/.platformio
         key: ${{ runner.os }}-${{ hashFiles('**/lockfiles') }}
@@ -35,12 +36,12 @@ jobs:
         python -m pip install --upgrade pip
         pip install --upgrade platformio
     - name: Run PlatformIO
-      run: pio run -e AI-Thinker-ESP32-Audio-Kit-V2_2-ES8388 -e AI-Thinker-ESP32-Audio-Kit-V2_2-AC101
+      run: pio run -e AI-Thinker-ESP32-Audio-Kit-V2_2-ES8388 -e AI-Thinker-ESP32-Audio-Kit-V2_2-AC101 -e YB-ESP32-S3-AMP-V3
       working-directory: .
     - name: Store builds
       uses: actions/upload-artifact@v4
       with:
-        name: build
+        name: build-${{ env.build_date }}
         path: |
           .pio/build/*/bootloader.bin
           .pio/build/*/firmware.bin

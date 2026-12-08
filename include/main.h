@@ -10,6 +10,16 @@ const char index_html[] PROGMEM = R"rawliteral(
 <head>
     <title>ESP32_A1S_Ratio - %HOSTNAME%</title>
     <style>
+        body{
+            background-color: black;
+            color: #666666;
+        }
+        a {
+            color: #666666;
+        }
+        input {
+            background-color: #666666;
+        }
         a:link {
             text-decoration: none;
         }
@@ -23,7 +33,7 @@ const char index_html[] PROGMEM = R"rawliteral(
             border: 0px;
             padding: 5px;
             color: mediumaquamarine;
-            background-color: black;
+            background-color: #444444;
             font-size: xx-large;
         }
 
@@ -32,7 +42,7 @@ const char index_html[] PROGMEM = R"rawliteral(
             border: 0px;
             padding: 5px;
             color: greenyellow;
-            background-color: black;
+            background-color: #444444;
             font-size: large;
         }
 
@@ -64,20 +74,23 @@ const char index_html[] PROGMEM = R"rawliteral(
         .singleStationContainer {}
 
         .station {
-            background-color: #cccccc;
             text-decoration: none;
             margin: 5px;
             display: inline-block;
         }
 
         .station:hover,
-        playStationButton:hover {
-            background-color: rgb(86, 84, 204);
+        .playStationButton:hover {
+            background-color: rgb(255, 84, 204);
+            color:rgb(0, 0, 0)
         }
 
-        .playStationButton {
-            background-color: #FFcccc;
+        .playStationButton {            
             display: inline-block;
+            background-color: #666666;
+            padding: 4px 4px;
+            border-radius: 4px;
+            color: white;
         }
 
         .volume-bar {
@@ -109,8 +122,9 @@ const char index_html[] PROGMEM = R"rawliteral(
     <script>
         // develope is easier local
         var host = 'A1S-Radio-448026455F34.home'
-        // host = 'a1s-radio-9cfab1f7a608.home'
+        host = 'a1s-radio-9cfab1f7a608.home'
         // host = 'a1s-radio-d0f7b1f7a608.home'
+        host = 'a1s-radio-0cd53027843c.home'
         var websocket;
 
         // borrowed from https://gist.github.com/g1eb/62d9a48164fe7336fdf4845e22ae3d2c
@@ -147,12 +161,15 @@ const char index_html[] PROGMEM = R"rawliteral(
             const curr = document.getElementById('currentPlaying').innerHTML;
             Array.prototype.forEach.call(document.getElementsByClassName('station'), function (element) {
                 if (element.innerHTML.includes(curr)) {
-                    element.style.backgroundColor = '#FFcccc';
+                    element.style.backgroundColor = '#222288';
                 } else {
-                    element.style.backgroundColor = '#cccccc';
+                    element.style.backgroundColor = '';
                 }
             }
             );
+        }
+        function scale(number, inMin, inMax, outMin, outMax) {
+            return (number - inMin) * (outMax - outMin) / (inMax - inMin) + outMin;
         }
 
         websocket = new WebSocket('ws://' + host + '/ws');
@@ -173,14 +190,16 @@ const char index_html[] PROGMEM = R"rawliteral(
                         document.getElementById('station').innerHTML = '&#x2047;'
                         document.getElementById('streamInfo').innerHTML = '&#x2047;'
                         document.title = '???' + document.title.substring(document.title.lastIndexOf(' - '))
-                        highlightStation() 
+                        highlightStation()
                         break
                     case 'V':
-                        document.getElementById('volume-bar-label').textContent = payload
-                        document.getElementById('volume-bar-fill').style.width = payload + '%'
+                        document.getElementById('volume-bar-label').textContent = splitted[1]
+                        var percentage = scale(parseInt(splitted[1]), 0, parseInt(splitted[2]), 0, 100) ;
+                        document.getElementById('volume-bar-fill').style.width = percentage + '%'
                         var volSlider = document.getElementById('volume')
-                        if (volSlider.value != parseInt(payload.toString())) {
-                            volSlider.value = parseInt(payload.toString())
+                        volSlider.max = parseInt(splitted[2].toString())
+                        if (volSlider.value != parseInt(splitted[1].toString())) {
+                            volSlider.value = parseInt(splitted[1].toString())
                         }
                         break
                     case 'ASTA':
@@ -234,7 +253,7 @@ const char index_html[] PROGMEM = R"rawliteral(
                 singleStationContainer.appendChild(ldiv);
                 stationsDiv.appendChild(singleStationContainer);
             });
-            highlightStation() 
+            highlightStation()
         });
         xhrConfig.open("GET", "http://" + host + "/config.json");
         xhrConfig.send();
@@ -251,7 +270,9 @@ const char index_html[] PROGMEM = R"rawliteral(
             xhrData.addEventListener("load", function () {
                 var dataJson = JSON.parse(this.responseText)
                 var footer = document.getElementById('footer')
-                footer.innerHTML = '<small>' + convertTime(dataJson.uptime / 1000) + ' &centerdot; '
+                footer.innerHTML = '<small>'
+                    + convertTime(dataJson.uptime / 1000) + ' &centerdot; '
+                    + dataJson.rssi + 'dBm &centerdot; '
                     + (dataJson.FreeHeap / 1024).toFixed(3) + 'kb &centerdot; (min: '
                     + (dataJson.MinFreeHeap / 1024).toFixed(3) + 'kb) &centerdot; '
                     + dataJson.compile_date + '</small></i>'
@@ -298,6 +319,7 @@ const char index_html[] PROGMEM = R"rawliteral(
     <a href="/config">config</a><br />
     <a href="/update">update</a><br />
     <a href="/data.json">data</a><br />
+    <a href="/resetwifi">reset WiFi</a><br />
     amp <a href="/amp?enable=1">on</a>/<a href="/amp?enable=0">off</a><br />
 
     <iframe src="" name="dummy" style="visibility:hidden;"></iframe>
@@ -308,12 +330,23 @@ const char index_html[] PROGMEM = R"rawliteral(
     )rawliteral";
     
 #define _DEFAULT_GPIO_SPDIFF_OUTPUT 12
+// YB-ESP32-S3-AMP
+// "IIC_EXTERNAL_CLK": 10,
+// "IIC_EXTERNAL_DATA": 9,
+// "ROTARY_ENCODER_A_CLK_PIN": 8,
+// "ROTARY_ENCODER_B_DT_PIN": 4,
+// "ROTARY_ENCODER_BUTTON_PIN": 3,
+// "ROTARY_ENCODER_STEPS": 2,
+// "volume": 10,
+
     const char _DEFAULT_CONFIG[] PROGMEM = R"rawliteral(
 {
   "volume": 60,
   "hostname": "",
   "GPIO_SPDIFF_OUTPUT": -1,
   "GPIO_PA_EN_EXTERNAL": -1,
+  "GPIO_PA_EN_EXTERNAL_PIN_MODE": 1,
+  "GPIO_PA_EN_EXTERNAL_ACTIVE": 0,
   "SCREEN_WIDTH": 128,
   "SCREEN_HEIGHT": 32,
   "IIC_EXTERNAL_CLK": 5,
@@ -322,10 +355,14 @@ const char index_html[] PROGMEM = R"rawliteral(
   "ROTARY_ENCODER_B_DT_PIN": 19,
   "ROTARY_ENCODER_BUTTON_PIN": 23,
   "ROTARY_ENCODER_STEPS": 2,
+  "FORCE_MONO": 0,
+  "ENABLE_SD_CARD": 0,
+  "TIMEZONE_STRING": "Europe%2FBerlin",
   "stations": [
     {
       "name": "Radio Rock Norge",
-      "url": "http://live-bauerno.sharp-stream.com/radiorock_no_mp3?direct=true"
+      "url": "http://live-bauerno.sharp-stream.com/radiorock_no_mp3?direct=true",
+      "metadata": "https://listenapi.planetradio.co.uk/api9.2/nowplaying/rro"
     },
     {
       "name": "Bob SH",

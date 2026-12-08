@@ -6,22 +6,43 @@
 // default some DAC
 #ifndef DAC2USE_ES8388
 #ifndef DAC2USE_AC101
+#ifndef DAC2USE_MAX98357A
+#ifndef USE_ARDUINO_AUDIO_TOOLS
 #define DAC2USE_ES8388 1
 // #define DAC2USE_AC101 1
+// #define DAC2USE_MAX98357A 1
+#endif
+#endif
 #endif
 #endif
 
+// #define USE_ETHERNET 1
+
 #ifdef DAC2USE_AC101
-#include "AC101.h" // https://github.com/schreibfaul1/AC101
+#include "AC101.h" // https://github.com/Yveaux/AC101
 #define DACNAME "AC101"
 #endif
 #ifdef DAC2USE_ES8388
 #define DACNAME "ES8388"
-#include "ES8388.h" // https://github.com/maditnerd/es8388
+#include "ES8388.h" // https://github.com/remisarrailh/es8388
 #endif
+#ifdef DAC2USE_MAX98357A
+#define DACNAME "MAX98357A"
+#define MAXVOLUME 21
+#define MINVOLUME 0
+// not special DAC commands available, fake it till you make it
+#endif
+
+#ifndef MAXVOLUME
+#define MAXVOLUME 100
+#define MINVOLUME 0
+#endif
+
 #include <ArduinoOTA.h>
+#ifndef USE_ETHERNET
 #include <ESPAsyncWebServer.h>   // https://github.com/me-no-dev/ESPAsyncWebServer
 #include <ESPAsyncWiFiManager.h> // https://github.com/tzapu/WiFiManager
+#endif                           // USE_ETHERNET
 #include <ESP32Encoder.h>        // https://github.com/madhephaestus/ESP32Encoder
 #include <ElegantOTA.h>
 #include <ArduinoJson.h>
@@ -31,6 +52,22 @@
 #include <time.h>
 // #include <SPIFFS.h>
 #include "main.h"
+
+#include <RCSwitch.h>
+RCSwitch rcSwitchReveiver = RCSwitch();
+
+// LAN8720A support?
+#ifdef USE_ETHERNET
+#ifndef ESP32
+#ifdef defined(CONFIG_IDF_TARGET_ESP32S3)
+// the ESP32-S3 is not detected by WebServer_WT32_ETH01.h
+#define ESP32 1
+#endif // CONFIG_IDF_TARGET_ESP32S3
+#endif // ESP32
+// #include <Ethernet.h>
+#include <ETH.h>
+#include <WebServer_WT32_ETH01.h>
+#endif // USE_ETHERNET
 
 #include <Wire.h>
 TwoWire I2C_2 = TwoWire(1);
@@ -50,21 +87,29 @@ TwoWire I2C_2 = TwoWire(1);
 
 AsyncWebServer asyncWebServer(80);
 AsyncWebSocket asyncWebSocket("/ws");
+#ifndef USE_ETHERNET
 DNSServer dnsServer;
+#endif
 char hostname[32 + 1];
 const char compile_date[] = __DATE__ " " __TIME__;
 esp_reset_reason_t reason;
-char lastPlayedUrl[2048];
-char lastPlayedStreamTitle[2048];
-char lastPlayedStation[2048];
+char lastPlayedUrl[160];
+char lastPlayedStreamTitle[128];
+char lastPlayedStation[160];
+char lastPlayedStationMetaDataUrl[160];
+unsigned long long nextMetaDataRetrieve = 0;
 
 JsonDocument configJSON;
+// DynamicJsonDocument configJSON(4096);
+bool configLoaded = false;
 const char *CONFIGFILENAME = "/radioconf.json";
 #define _MAX_JSONBUFFERSIZE 3072
 
+static TaskHandle_t main_task_handle;
+
 const char *ntpServer = "pool.ntp.org";
 long gmtOffset_sec = 0;
-const int daylightOffset_sec = 60000;
+int daylightOffset_sec = 60 * 60; // 1 hour
 struct tm timeinfo;
 
 RTC_NOINIT_ATTR int currentStationNum;
@@ -94,6 +139,26 @@ RTC_NOINIT_ATTR int currentStationNum;
 #define I2S_LRC 25
 #define I2S_MCLK 0
 #define I2S_DOUT 26
+constexpr uint8_t ES8388_I2C_ADDRESS = 0x10;
+constexpr uint8_t ES8388_DACCONTROL2_REGISTER = 0x18;
+constexpr uint8_t ES8388_DAC_MCLK_RATIO_128 = 0x00;
+#endif
+
+#ifdef DAC2USE_MAX98357A
+// https://github.com/yellobyte/ESP32-DevBoards-Getting-Started/tree/main/boards/YB-ESP32-S3-AMP
+#define I2S_DSIN -1 // pin not used
+#define I2S_BCLK 5
+#define I2S_LRC 6
+#define I2S_MCLK -1
+#define I2S_DOUT 7
+#endif
+
+#ifdef USE_ARDUINO_AUDIO_TOOLS
+#define I2S_DSIN -1 // pin not used
+#define I2S_BCLK 5
+#define I2S_LRC 6
+#define I2S_MCLK -1
+#define I2S_DOUT 7
 #endif
 
 // I2C GPIOs
@@ -131,9 +196,19 @@ static ES8388 dac; // ES8388 (new board)
 #endif
 RTC_NOINIT_ATTR int volume; // 0...100
 
-int8_t GPIO_SPDIFF_OUTPUT = GPIO_NUM_NC;
-int8_t GPIO_PA_EN_EXTERNAL = GPIO_NUM_NC;
+int64_t RCSWITCH_VOLUP = 0;
+int64_t RCSWITCH_VOLDOWN = 0;
+int64_t RCSWITCH_NEXTSTATION = 0;
+unsigned long long lastRcSwitchReceived = 0;
 
+int8_t GPIO_SPDIFF_OUTPUT = GPIO_NUM_NC;
+int8_t GPIO_RCSWITCH = GPIO_NUM_NC;
+int8_t GPIO_PA_EN_EXTERNAL = GPIO_NUM_NC;
+uint8_t GPIO_PA_EN_EXTERNAL_PIN_MODE = INPUT_PULLUP;
+uint8_t GPIO_PA_EN_EXTERNAL_ACTIVE = HIGH;
+uint8_t FORCE_MONO = false;
+uint8_t ENABLE_SD_CARD = false;
+String TIMEZONE_STRING = "Europe%2FBerlin";
 #ifdef USE_ARDUINO_AUDIO_TOOLS
 
 // const char *urls[] = {
@@ -168,7 +243,11 @@ void audio_icyurl(const char *info);
 void audio_lasthost(const char *info);
 void audio_eof_speech(const char *info);
 #else
-Audio audio;
+Audio &getAudio()
+{
+  static Audio instance;
+  return instance;
+}
 #endif
 
 // #ifdef U8X8_HAVE_HW_SPI
@@ -185,10 +264,31 @@ uint16_t _screen_height = 32;
 
 Adafruit_SSD1306 *display_ssd1306; // (_screen_width, _screen_height, &I2C_2, -1);
 volatile boolean foundSSD1306Display = false;
-
 // #####################################################################
 
-void loadConfigFromFlash()
+time_t parseDateTime(const char *datetime)
+{
+  struct tm tm;
+  memset(&tm, 0, sizeof(tm));
+
+  // Parse "YYYY-MM-DD HH:MM:SS"
+  sscanf(datetime, "%d-%d-%d %d:%d:%d",
+         &tm.tm_year,
+         &tm.tm_mon,
+         &tm.tm_mday,
+         &tm.tm_hour,
+         &tm.tm_min,
+         &tm.tm_sec);
+
+  // Adjust values for struct tm
+  tm.tm_year -= 1900; // Years since 1900
+  tm.tm_mon -= 1;     // Months since January (0–11)
+  tm.tm_isdst = -1;   // Let system determine DST
+
+  return mktime(&tm);
+}
+
+boolean loadConfigFromFlash()
 {
   static const char *TAG = "loadConfigFromFlash";
   File file;
@@ -246,10 +346,11 @@ void loadConfigFromFlash()
     derr = deserializeJson(configJSON, _DEFAULT_CONFIG);
     if (derr == DeserializationError::Ok)
     {
-      configLoaded = true;
+      // configLoaded = true;
     }
   }
   Serial.printf("configLoaded: %d size: %d stations: %d\r\n", configLoaded, configJSON.size(), configJSON["stations"].size());
+  return configLoaded;
 }
 
 void setAmpEnabled(boolean enable)
@@ -268,7 +369,7 @@ int getUTCOffsetMinutes()
   http.setTimeout(2000);
   int utcoffsetminutes = 0;
   // this includes DST!
-  if (http.begin("http://iot.thje.net/time.php?utcoffset&tz=Europe%2FBerlin"))
+  if (http.begin("http://iot.thje.net/time.php?utcoffset&tz=" + TIMEZONE_STRING))
   {
     int httpCode = http.GET();
 
@@ -320,7 +421,7 @@ void drawDisplay()
     display_ssd1306->getTextBounds(buff, 0, 0, &x1, &y1, &w, &h);
 
     int volBarX = w - x1 + 3;
-    int mapped = map(volume, 0, 100, 0, _screen_width - volBarX);
+    int mapped = map(volume, 0, MAXVOLUME, 0, _screen_width - volBarX);
     for (int y = _screen_height - 4; y < _screen_height - 1; y++)
     {
       display_ssd1306->drawLine(volBarX, y, volBarX + mapped, y, WHITE);
@@ -335,13 +436,13 @@ void drawDisplay()
 void setVolume(int value, boolean justTemporary = false)
 {
   // Serial.printf("Volume set to: %d\r\n", value);
-  if (value > 100)
+  if (value > MAXVOLUME)
   {
-    value = 100;
+    value = MAXVOLUME;
   }
-  if (value < 0)
+  if (value < MINVOLUME)
   {
-    value = 0;
+    value = MINVOLUME;
   }
 
   if (!justTemporary)
@@ -362,9 +463,15 @@ void setVolume(int value, boolean justTemporary = false)
   dac.SetVolumeHeadphone(value);
 #endif
 
+#ifdef DAC2USE_MAX98357A
+  // not special DAC commands available, set it via the library
+  // audio.setVolume(map(volume, 0, 100, 0, 21));
+  getAudio().setVolume(volume);
+#endif
+
   if (!justTemporary)
   {
-    asyncWebSocket.textAll("V\t" + String(volume));
+    asyncWebSocket.textAll("V\t" + String(volume) + "\t" + String(MAXVOLUME));
     drawDisplay();
   }
 }
@@ -374,7 +481,7 @@ void actionPlayPause()
 #ifdef USE_ARDUINO_AUDIO_TOOLS
   // TODO: implement
 #else
-  audio.pauseResume();
+  getAudio().pauseResume();
 #endif
 }
 void actionVolumeUp() { setVolume(volume + 1); }
@@ -396,7 +503,7 @@ void actionUpdateStarting()
   // player.stop();
   copier.setActive(false);
 #else
-  audio.stopSong();
+  getAudio().stopSong();
 #endif
 
   if (foundSSD1306Display)
@@ -454,6 +561,106 @@ void printMetaData(MetaDataType type, const char *str, int len)
 }
 #endif
 
+void getStationMetaDataInfo()
+{
+  // Serial.printf("getStationMetaDataInfo():: lastPlayedStationMetaDataUrl(%d): %s\r\n", strlen(lastPlayedStationMetaDataUrl), lastPlayedStationMetaDataUrl);
+  if (lastPlayedStationMetaDataUrl == NULL || strlen(lastPlayedStationMetaDataUrl) == 0)
+  {
+    // nextMetaDataRetrieve = 0;
+    return;
+  }
+  // Serial.printf("lastPlayedStationMetaDataUrl: %s\r\n", lastPlayedStationMetaDataUrl);
+  if (1 == 1)
+  {
+
+    char buff[128];
+    HTTPClient http;
+    // WiFiClient newClient;
+    if (http.begin(lastPlayedStationMetaDataUrl))
+    {
+      int httpCode = http.GET();
+      if (httpCode > 0)
+      {
+        // HTTP header has been send and Server response header has been handled
+        // Serial.printf("[HTTP] GET... code: %d\n", httpCode);
+
+        // file found at server
+        if (httpCode == HTTP_CODE_OK)
+        {
+          String payload = http.getString();
+          // Serial.println(payload);
+          JsonDocument doc;
+          DeserializationError derr = deserializeJson(doc, payload);
+          if (derr == DeserializationError::Ok)
+          {
+            if (doc["EventType"].is<String>() && doc["ArtistName"].is<String>() && doc["TrackTitle"].is<String>())
+            {
+              if (doc["EventType"].as<String>() == "S")
+              {
+                if (doc["EventFinish"].is<String>())
+                {
+                  // Parse the JSON and check the event Date /End to be within time
+                  getLocalTime(&timeinfo);
+                  sprintf(buff, "%s", doc["EventFinish"].as<String>().c_str());
+                  time_t eventFinish = parseDateTime(buff);
+                  time_t currentTime = mktime(&timeinfo);
+                  double diffTime = difftime(eventFinish, currentTime);
+                  // wintertime matches with   "gmtOffset_sec": 3600,
+                  if (diffTime > 4.0 && diffTime < 10 * 60)
+                  {
+                    nextMetaDataRetrieve = millis() + ((diffTime + 1) * 1000);
+                    Serial.print("ef: ");
+                    Serial.print(doc["EventFinish"].as<String>());
+                    Serial.print("\tcurr: ");
+                    Serial.print(currentTime);
+                    Serial.print("\tfin: ");
+                    Serial.print(eventFinish);
+                    Serial.print("\t");
+                    Serial.printf("adjusted nextMetaDataRetrieve: %f to %llu\r\n", diffTime, nextMetaDataRetrieve);
+                  }
+                  // Serial.println(doc["EventFinish"].as<String>());
+                  // Serial.println(diffTime);
+                }
+                // Serial.println(doc["eventType"].as<String>());
+                // Serial.println(doc["eventSongArtist"].as<String>());
+                // Serial.println(doc["eventSongTitle"].as<String>());
+                // snprintf(buff, sizeof(buff), "%s - %s", doc["ArtistName"].as<String>().c_str(), doc["TrackTitle"].as<String>().c_str());
+                // if (!strcmp(buff, lastPlayedStreamTitle))
+                // {
+                //   strcpy(lastPlayedStreamTitle, buff);
+                //   audio_showstreamtitle(lastPlayedStreamTitle);
+                // }
+                snprintf(lastPlayedStreamTitle, sizeof(buff), "%s - %s", doc["ArtistName"].as<String>().c_str(), doc["TrackTitle"].as<String>().c_str());
+                audio_showstreamtitle(lastPlayedStreamTitle);
+              }
+              else
+              {
+                Serial.printf("EventType is not S...\r\n");
+              }
+            }
+            else
+            {
+              Serial.printf("EventType || ArtistName || TrackTitle not set\r\n");
+            }
+          }
+          else
+          {
+            Serial.printf("DeserializationError: %d\r\n", derr);
+          }
+        }
+      }
+      else
+      {
+        Serial.printf("[HTTP]getStationMetaDataInfo GET... failed, error: %s\n", http.errorToString(httpCode).c_str());
+      }
+    }
+    else
+    {
+      Serial.printf("[HTTP]getStationMetaDataInfo begin... failed\r\n");
+    }
+  }
+}
+
 void playUrl(const char *url)
 {
   int oldVol = volume;
@@ -472,6 +679,18 @@ void playUrl(const char *url)
       // Serial.print("FOUND::: ");
       currentStationNum = i;
       sprintf(lastPlayedStation, "%s", v["name"].as<String>().c_str());
+      if (v["name"].is<String>())
+      {
+        sprintf(lastPlayedStationMetaDataUrl, "%s", v["metadata"].as<String>().c_str());
+        if (strncmp(lastPlayedStationMetaDataUrl, "http", 4) != 0)
+        {
+          lastPlayedStationMetaDataUrl[0] = 0;
+        }
+      }
+      else
+      {
+        lastPlayedStationMetaDataUrl[0] = 0;
+      }
     }
     // Serial.println(v.as<string>().c_str());
     i++;
@@ -527,14 +746,16 @@ void playUrl(const char *url)
   urlStream.begin(surl.c_str());
   copier.setActive(true);
 #else
-  audio.connecttohost(url);
+  getAudio().connecttohost(url);
+
+  nextMetaDataRetrieve = millis() + 5000;
 #endif
 
   // setAmpEnabled(true);
   setVolume(oldVol, true);
 }
 
-void changeStationIndex(int newIndex)
+void changeStationIndex(int newIndex, boolean wraparound = false)
 {
   if (currentStationNum == newIndex)
   {
@@ -542,6 +763,10 @@ void changeStationIndex(int newIndex)
   }
   JsonArray array = configJSON["stations"].as<JsonArray>();
   int i = 0;
+  if (wraparound)
+  {
+    newIndex = newIndex % array.size();
+  }
   for (JsonVariant v : array)
   {
     if (i == newIndex)
@@ -566,7 +791,7 @@ void onWebSocketEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsE
     client->text("C\t" + String(lastPlayedUrl));
     client->text("ASTT\t" + String(lastPlayedStreamTitle));
     client->text("ASTA\t" + String(lastPlayedStation));
-    client->text("V\t" + String(volume));
+    client->text("V\t" + String(volume) + "\t" + String(MAXVOLUME));
     break;
   case WS_EVT_DISCONNECT:
     // Serial.printf("WebSocket client #%u disconnected\n", client->id());
@@ -605,6 +830,19 @@ void onWebSocketEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsE
   }
 }
 
+String loadStringFromConfig(const char *key, String defaultValue)
+{
+  if (configJSON[key].is<String>())
+  {
+    return configJSON[key].as<String>();
+  }
+  else
+  {
+    configJSON[key] = defaultValue;
+  }
+  return defaultValue;
+}
+
 int loadIntFromConfig(const char *key, int defaultValue)
 {
   if (configJSON[key].is<int>())
@@ -618,18 +856,54 @@ int loadIntFromConfig(const char *key, int defaultValue)
   return defaultValue;
 }
 
+#ifdef USE_ETHERNET
+
+void SA2_ETH01_event(WiFiEvent_t event)
+{
+  WT32_ETH01_event(event);
+  switch (event)
+  {
+// #if USING_CORE_ESP32_CORE_V200_PLUS
+#if ((defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 2)) && (ARDUINO_ESP32_GIT_VER != 0x46d5afb1))
+
+  case ARDUINO_EVENT_ETH_START:
+    // set eth hostname here
+    ETH.setHostname(hostname);
+    break;
+
+#else
+  case SYSTEM_EVENT_ETH_START:
+    // set eth hostname here
+    ETH.setHostname(hostname);
+    break;
+
+#endif
+
+  default:
+    break;
+  }
+}
+#endif // USE_ETHERNET
+
 void setup()
 {
+  Serial.println("\r\nsetup");
   reason = esp_reset_reason();
+  main_task_handle = xTaskGetCurrentTaskHandle();
 
   if ((reason == ESP_RST_POWERON) || (reason == ESP_RST_UNKNOWN))
   {
     currentStationNum = -1;
-    volume = 70;
+    volume = ((MAXVOLUME - MINVOLUME) / 3) * 2;
   }
 
   Serial.begin(115200);
-  Serial.println("\r\nReset");
+#if ARDUINO_USB_CDC_ON_BOOT == 1
+  // we continue only when serial port becomes available: only needed for board revision 3.x
+  // disable when not connected to USB
+  // while (!Serial)
+  //   ;
+#endif
 
   uint64_t chipid = ESP.getEfuseMac(); // The chip ID is essentially its MAC
                                        // address(length: 6 bytes).
@@ -649,10 +923,10 @@ void setup()
   Serial.printf_P(PSTR("FlashChipMode:     %d\r\n"), ESP.getFlashChipMode());
   Serial.printf_P(PSTR("SketchSize:        %d\r\n"), ESP.getSketchSize());
   Serial.printf_P(PSTR("FreeSketchSpace:   %d\r\n"), ESP.getFreeSketchSpace());
-  Serial.printf_P(PSTR("ArduinoStack:      %d\r\n"),
-                  getArduinoLoopTaskStackSize());
+  Serial.printf_P(PSTR("ArduinoStack:      %d\r\n"), getArduinoLoopTaskStackSize());
   Serial.printf_P(PSTR("ArduinoVersion:    %d.%d.%d\r\n"),
-                  ESP_ARDUINO_VERSION_MAJOR, ESP_ARDUINO_VERSION_MINOR,
+                  ESP_ARDUINO_VERSION_MAJOR,
+                  ESP_ARDUINO_VERSION_MINOR,
                   ESP_ARDUINO_VERSION_PATCH);
 
   // pinMode(BUTTON_3_PIN, INPUT_PULLUP);
@@ -669,126 +943,204 @@ void setup()
   // button6.begin(BUTTON_6_PIN);
   // button6.setClickHandler(buttonClick);
 
-  loadConfigFromFlash();
+  configLoaded = loadConfigFromFlash();
 
-  // only load volume from conifg if not reset
-  if ((reason == ESP_RST_POWERON) || (reason == ESP_RST_UNKNOWN))
+  sprintf(hostname, "A1S-Radio-%04X%08X", (uint16_t)(chipid >> 32),
+          (uint32_t)chipid);
+
+#ifdef USE_ETHERNET
+  Serial.printf("Starting ETH01...");
+  // To be called before ETH.begin()
+  // WT32_ETH01_onEvent();
+  // replace by custom handler to set hostname
+  WiFi.onEvent(SA2_ETH01_event);
+
+  // bool begin(uint8_t phy_addr=ETH_PHY_ADDR, int power=ETH_PHY_POWER, int mdc=ETH_PHY_MDC, int mdio=ETH_PHY_MDIO,
+  //            eth_phy_type_t type=ETH_PHY_TYPE, eth_clock_mode_t clk_mode=ETH_CLK_MODE);
+  // ETH.begin(ETH_PHY_ADDR, ETH_PHY_POWER, ETH_PHY_MDC, ETH_PHY_MDIO, ETH_PHY_TYPE, ETH_CLK_MODE);
+  ETH.begin(ETH_PHY_ADDR, ETH_PHY_POWER);
+
+  // Static IP, leave without this line to get IP via DHCP
+  // bool config(IPAddress local_ip, IPAddress gateway, IPAddress subnet, IPAddress dns1 = 0, IPAddress dns2 = 0);
+  // ETH.config(myIP, myGW, mySN, myDNS);
+
+  Serial.printf("ETH01 connecting");
+  while (!WT32_ETH01_isConnected())
   {
-    volume = loadIntFromConfig("volume", volume);
+    delay(500);
+    Serial.print(".");
   }
-  _screen_width = loadIntFromConfig("SCREEN_WIDTH", _screen_width);
-  _screen_height = loadIntFromConfig("SCREEN_HEIGHT", _screen_height);
-  IIC_EXTERNAL_CLK = loadIntFromConfig("IIC_EXTERNAL_CLK", IIC_EXTERNAL_CLK);
-  IIC_EXTERNAL_DATA = loadIntFromConfig("IIC_EXTERNAL_DATA", IIC_EXTERNAL_DATA);
-  ROTARY_ENCODER_A_CLK_PIN = loadIntFromConfig("ROTARY_ENCODER_A_CLK_PIN", ROTARY_ENCODER_A_CLK_PIN);
-  ROTARY_ENCODER_B_DT_PIN = loadIntFromConfig("ROTARY_ENCODER_B_DT_PIN", ROTARY_ENCODER_B_DT_PIN);
-  ROTARY_ENCODER_BUTTON_PIN = loadIntFromConfig("ROTARY_ENCODER_BUTTON_PIN", ROTARY_ENCODER_BUTTON_PIN);
-  ROTARY_ENCODER_STEPS = loadIntFromConfig("ROTARY_ENCODER_STEPS", ROTARY_ENCODER_STEPS);
-  GPIO_SPDIFF_OUTPUT = loadIntFromConfig("GPIO_SPDIFF_OUTPUT", GPIO_SPDIFF_OUTPUT);
-  GPIO_PA_EN_EXTERNAL = loadIntFromConfig("GPIO_PA_EN_EXTERNAL", GPIO_PA_EN_EXTERNAL);
+  Serial.printf("ETH01 connected!\n");
 
-  display_ssd1306 = new Adafruit_SSD1306(_screen_width, _screen_height, &I2C_2, -1);
-
-  if (IIC_EXTERNAL_DATA != GPIO_NUM_NC && IIC_EXTERNAL_CLK != GPIO_NUM_NC)
+  if (WT32_ETH01_isConnected())
   {
-    Serial.printf("Starting 2nd I2C on data: %d clk: %d...", IIC_EXTERNAL_DATA, IIC_EXTERNAL_CLK);
-    I2C_2.begin(IIC_EXTERNAL_DATA, IIC_EXTERNAL_CLK, IIC_EXTERNAL_DATA_FREQ);
-    Serial.printf("OK\r\n");
+    Serial.printf("ETH.linkSpeed(): %d\r\n", ETH.linkSpeed());
+    Serial.print("IP: ");
+    Serial.println(ETH.localIP());
+  }
 
-    Serial.println();
-    Serial.println("I2C scanner. Scanning ...");
-    uint8_t count = 0;
+#endif // USE_ETHERNET
+
+#ifndef USE_ETHERNET
+  WiFi.setHostname(hostname);
+  AsyncWiFiManager wifiManager(&asyncWebServer, &dnsServer);
+  wifiManager.setConnectTimeout(30);
+  // // wifiManager.resetSettings();
+  wifiManager.autoConnect(hostname, NULL);
+
+  // //  WiFi.begin("Galaxy A55 5G FF2A", "12345678");
+  // while (WiFi.status() != WL_CONNECTED)
+  // {
+  //   delay(500);
+  //   Serial.print(".");
+  // }
+
+  // WiFi.setDNS(IPAddress(8, 8, 8, 8), IPAddress(8, 8, 4, 4));
+  // IPAddress dnsAddress = WiFi.dnsIP(0);
+  // Serial.printf("DNS: %s\n", dnsAddress.toString().c_str());
+  // dnsAddress = WiFi.dnsIP(1);
+  // Serial.printf("DNS: %s\n", dnsAddress.toString().c_str());
+
+#endif // USE_ETHERNET
+  if (configLoaded)
+  {
+    // only load volume from config if not reset
+    if ((reason == ESP_RST_POWERON) || (reason == ESP_RST_UNKNOWN))
+    {
+      volume = loadIntFromConfig("volume", volume);
+      if (volume > MAXVOLUME)
+      {
+        volume = (((MAXVOLUME - MINVOLUME) / 3) * 2);
+      }
+    }
+    _screen_width = loadIntFromConfig("SCREEN_WIDTH", _screen_width);
+    _screen_height = loadIntFromConfig("SCREEN_HEIGHT", _screen_height);
+    IIC_EXTERNAL_CLK = loadIntFromConfig("IIC_EXTERNAL_CLK", IIC_EXTERNAL_CLK);
+    IIC_EXTERNAL_DATA = loadIntFromConfig("IIC_EXTERNAL_DATA", IIC_EXTERNAL_DATA);
+    ROTARY_ENCODER_A_CLK_PIN = loadIntFromConfig("ROTARY_ENCODER_A_CLK_PIN", ROTARY_ENCODER_A_CLK_PIN);
+    ROTARY_ENCODER_B_DT_PIN = loadIntFromConfig("ROTARY_ENCODER_B_DT_PIN", ROTARY_ENCODER_B_DT_PIN);
+    ROTARY_ENCODER_BUTTON_PIN = loadIntFromConfig("ROTARY_ENCODER_BUTTON_PIN", ROTARY_ENCODER_BUTTON_PIN);
+    ROTARY_ENCODER_STEPS = loadIntFromConfig("ROTARY_ENCODER_STEPS", ROTARY_ENCODER_STEPS);
+    GPIO_RCSWITCH = loadIntFromConfig("GPIO_RCSWITCH", GPIO_RCSWITCH);
+    RCSWITCH_VOLUP = loadIntFromConfig("RCSWITCH_VOLUP", RCSWITCH_VOLUP);
+    RCSWITCH_VOLDOWN = loadIntFromConfig("RCSWITCH_VOLDOWN", RCSWITCH_VOLDOWN);
+    RCSWITCH_NEXTSTATION = loadIntFromConfig("RCSWITCH_NEXTSTATION", RCSWITCH_NEXTSTATION);
+    GPIO_SPDIFF_OUTPUT = loadIntFromConfig("GPIO_SPDIFF_OUTPUT", GPIO_SPDIFF_OUTPUT);
+    GPIO_PA_EN_EXTERNAL = loadIntFromConfig("GPIO_PA_EN_EXTERNAL", GPIO_PA_EN_EXTERNAL);
+    GPIO_PA_EN_EXTERNAL_PIN_MODE = loadIntFromConfig("GPIO_PA_EN_EXTERNAL_PIN_MODE", GPIO_PA_EN_EXTERNAL_PIN_MODE);
+    GPIO_PA_EN_EXTERNAL_ACTIVE = loadIntFromConfig("GPIO_PA_EN_EXTERNAL_ACTIVE", GPIO_PA_EN_EXTERNAL_ACTIVE);
+    FORCE_MONO = loadIntFromConfig("FORCE_MONO", FORCE_MONO);
+    ENABLE_SD_CARD = loadIntFromConfig("ENABLE_SD_CARD", FORCE_MONO);
+    TIMEZONE_STRING = loadStringFromConfig("TIMEZONE_STRING", TIMEZONE_STRING);
+
+    if (IIC_EXTERNAL_DATA != GPIO_NUM_NC && IIC_EXTERNAL_CLK != GPIO_NUM_NC)
+    {
+      Serial.printf("Starting 2nd I2C on data: %d clk: %d...", IIC_EXTERNAL_DATA, IIC_EXTERNAL_CLK);
+      I2C_2.begin(IIC_EXTERNAL_DATA, IIC_EXTERNAL_CLK, IIC_EXTERNAL_DATA_FREQ);
+      Serial.printf("OK\r\n");
+
+      Serial.println();
+      Serial.println("I2C scanner. Scanning ...");
+      uint8_t count = 0;
 
 #define MIN_I2C_DEVICE_ADDR 8
 #define MAX_I2C_DEVICE_ADDR 120
-    // for (uint8_t i = MIN_I2C_DEVICE_ADDR; i < MAX_I2C_DEVICE_ADDR; i++)
-    for (uint8_t i = SSD1306_ADDRESS; i < SSD1306_ADDRESS + 1; i++)
-    {
-      I2C_2.beginTransmission(i);
-      if (I2C_2.endTransmission() == 0)
+      // for (uint8_t i = MIN_I2C_DEVICE_ADDR; i < MAX_I2C_DEVICE_ADDR; i++)
+      for (uint8_t i = SSD1306_ADDRESS; i < SSD1306_ADDRESS + 1; i++)
       {
-        Serial.printf("Found 0x%02x\r\n", i);
-        if (i == SSD1306_ADDRESS)
+        I2C_2.beginTransmission(i);
+        if (I2C_2.endTransmission() == 0)
         {
-          foundSSD1306Display = true;
+          Serial.printf("Found 0x%02x\r\n", i);
+          if (i == SSD1306_ADDRESS)
+          {
+            foundSSD1306Display = true;
+            display_ssd1306 = new Adafruit_SSD1306(_screen_width, _screen_height, &I2C_2, -1);
+          }
         }
+        else
+        {
+          // Serial.printf("Absent 0x%02x", i);
+        }
+      }
+      Serial.printf("DONE\r\n");
+    }
+
+    if (foundSSD1306Display)
+    {
+      Serial.printf("SSD1306 display init (0x%02x)...\\n", SSD1306_ADDRESS);
+      // fonts see https://github.com/olikraus/u8g2/wiki/fntlist8
+      // if (u8g2.begin())
+      // {
+      //   Serial.println(F("OK"));
+      //   u8g2.setPowerSave(0);
+      //   u8g2.clearBuffer();
+      //   u8g2.setFont(u8g2_font_ncenB08_tr);
+      //   u8g2.drawStr(0, 10, "Booting...");
+      //   u8g2.setFont(u8g2_font_squeezed_r7_tr);
+      //   u8g2.drawStr(0, 20, compile_date);
+      //   u8g2.sendBuffer();
+      //   u8g2.setFont(u8g2_font_ncenB08_tr);
+      // }
+      // else
+      // {
+      //   Serial.println(F("FAILED"));
+      // }
+      // #define SSD1306_EXTERNALVCC 0x01  ///< External display voltage source
+      // #define SSD1306_SWITCHCAPVCC 0x02 ///< Gen. display voltage from 3.3V
+      display_ssd1306->begin(SSD1306_SWITCHCAPVCC, SSD1306_ADDRESS);
+      display_ssd1306->dim(false);
+      // display.ssd1306_command(SSD1306_SETCONTRAST);
+      // display.ssd1306_command(0xFF);
+
+      display_ssd1306->clearDisplay();
+      display_ssd1306->display();
+
+      display_ssd1306->setTextColor(WHITE);
+      display_ssd1306->setTextSize(2);
+      display_ssd1306->setCursor(0, 0);
+      display_ssd1306->println("Booting...");
+      display_ssd1306->setTextSize(1);
+      display_ssd1306->setCursor(0, _screen_height - 7);
+      display_ssd1306->println(compile_date);
+      display_ssd1306->display();
+    }
+
+    if (ENABLE_SD_CARD)
+    {
+      pinMode(SD_CS, OUTPUT);
+      digitalWrite(SD_CS, HIGH);
+      SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI);
+      SPI.setFrequency(1000000);
+
+      Serial.println(F("===== SD CARD INFO ====="));
+      if (SD.begin(SD_CS))
+      {
+        Serial.printf_P(PSTR("cardType:   %d\r\n"), SD.cardType());
+        Serial.printf_P(PSTR("cardSize:   %lld\r\n"), SD.cardSize());
+        Serial.printf_P(PSTR("totalBytes: %lld\r\n"), SD.totalBytes());
+        Serial.printf_P(PSTR("usedBytes:  %lld\r\n"), SD.usedBytes());
       }
       else
       {
-        // Serial.printf("Absent 0x%02x", i);
+        Serial.println(F("SD Init failed."));
       }
     }
-    Serial.printf("DONE\r\n");
-  }
+    else
+    {
+      Serial.println(F("SD Card support disabled."));
+    }
 
-  if (foundSSD1306Display)
-  {
-    Serial.printf("SSD1306 display init (0x%02x)...", SSD1306_ADDRESS);
-    // fonts see https://github.com/olikraus/u8g2/wiki/fntlist8
-    // if (u8g2.begin())
-    // {
-    //   Serial.println(F("OK"));
-    //   u8g2.setPowerSave(0);
-    //   u8g2.clearBuffer();
-    //   u8g2.setFont(u8g2_font_ncenB08_tr);
-    //   u8g2.drawStr(0, 10, "Booting...");
-    //   u8g2.setFont(u8g2_font_squeezed_r7_tr);
-    //   u8g2.drawStr(0, 20, compile_date);
-    //   u8g2.sendBuffer();
-    //   u8g2.setFont(u8g2_font_ncenB08_tr);
-    // }
-    // else
-    // {
-    //   Serial.println(F("FAILED"));
-    // }
-    // #define SSD1306_EXTERNALVCC 0x01  ///< External display voltage source
-    // #define SSD1306_SWITCHCAPVCC 0x02 ///< Gen. display voltage from 3.3V
-    display_ssd1306->begin(SSD1306_SWITCHCAPVCC, SSD1306_ADDRESS);
-    display_ssd1306->dim(false);
-    // display.ssd1306_command(SSD1306_SETCONTRAST);
-    // display.ssd1306_command(0xFF);
-
-    display_ssd1306->clearDisplay();
-    display_ssd1306->display();
-
-    display_ssd1306->setTextColor(WHITE);
-    display_ssd1306->setTextSize(2);
-    display_ssd1306->setCursor(0, 0);
-    display_ssd1306->println("Booting...");
-    display_ssd1306->setTextSize(1);
-    display_ssd1306->setCursor(0, _screen_height - 7);
-    display_ssd1306->println(compile_date);
-    display_ssd1306->display();
-  }
-
-  pinMode(SD_CS, OUTPUT);
-  digitalWrite(SD_CS, HIGH);
-  SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI);
-  SPI.setFrequency(1000000);
-
-  Serial.println(F("===== SD CARD INFO ====="));
-  if (SD.begin(SD_CS))
-  {
-    Serial.printf_P(PSTR("cardType:   %d\r\n"), SD.cardType());
-    Serial.printf_P(PSTR("cardSize:   %lld\r\n"), SD.cardSize());
-    Serial.printf_P(PSTR("totalBytes: %lld\r\n"), SD.totalBytes());
-    Serial.printf_P(PSTR("usedBytes:  %lld\r\n"), SD.usedBytes());
-  }
-  else
-  {
-    Serial.println(F("SD Init failed."));
-  }
-
-  AsyncWiFiManager wifiManager(&asyncWebServer, &dnsServer);
-  sprintf(hostname, "A1S-Radio-%04X%08X", (uint16_t)(chipid >> 32),
-          (uint32_t)chipid);
-  WiFi.setHostname(hostname);
-  wifiManager.autoConnect(hostname, NULL);
-
-  // Init and get the time
-  gmtOffset_sec = getUTCOffsetMinutes() * 60;
-  configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
-
+    // Init and get the time
+    if (TIMEZONE_STRING.length() > 0)
+    {
+      gmtOffset_sec = getUTCOffsetMinutes() * 60;
+      daylightOffset_sec = 0; // getUTCOffsetMinutes includes DST
+      // configTime(long gmtOffset_sec, int daylightOffset_sec
+      configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+      Serial.printf("Time set up for %s with GMT offset: %d\r\n", TIMEZONE_STRING.c_str(), gmtOffset_sec);
+    }
+  } // configLoaded
   DefaultHeaders::Instance().addHeader("Access-Control-Allow-Headers", "*");
   DefaultHeaders::Instance().addHeader("Access-Control-Allow-Origin", "*");
   DefaultHeaders::Instance().addHeader("Access-Control-Allow-Methods", "GET, POST, PUT");
@@ -821,7 +1173,7 @@ void setup()
                           {
                             serializeJson(configJSON, file);
                             file.close();
-                            Serial.println("Config has been saved");
+                            Serial.printf("Config has been saved... Used: %d\r\n", LittleFS.usedBytes());
                           }
                           request->redirect("/config");
                           LittleFS.end();
@@ -839,7 +1191,7 @@ void setup()
                     { 
                 char json[_MAX_JSONBUFFERSIZE];
                 serializeJsonPretty(configJSON, json);
-                request->send(200, "text/html", String() + "<html><body><form action=\"/config.json\" method=\"POST\"><textarea name=\"config\" cols=\"100\" rows=\"35\">" + json + "</textarea><br /><button>Save</button></form></body></html>"); });
+                request->send(200, "text/html", String() + "<html><body><form action=\"/config.json\" method=\"POST\"><textarea name=\"config\" cols=\"100\" rows=\"35\">" + json + "</textarea><br /><button>Save</button></form><br /><a href=\"/\">back</a></body></html>"); });
 
   asyncWebServer.on("/playpause", HTTP_GET, [](AsyncWebServerRequest *request)
                     {
@@ -881,9 +1233,17 @@ void setup()
       actionVolumeDown(); });
   asyncWebServer.on("/reset", HTTP_GET, [](AsyncWebServerRequest *request)
                     {
-    request->send(200, "text/plain", "OK");
-    ESP.restart(); });
+        request->send(200, "text/plain", "OK");
+        ESP.restart(); });
+#ifndef USE_ETHERNET
+  asyncWebServer.on("/resetwifi", HTTP_GET, [](AsyncWebServerRequest *request)
+                    {
+          request->send(200, "text/plain", "OK");
+          
+  AsyncWiFiManager wifiManager(&asyncWebServer, &dnsServer);
+    wifiManager.resetSettings(); });
 
+#endif // USE_ETHERNET
   asyncWebServer.on("/data.json", HTTP_GET, [](AsyncWebServerRequest *request)
                     {
                       JsonDocument responseJson;
@@ -893,6 +1253,7 @@ void setup()
                       responseJson["hostname"] = WiFi.getHostname();
                       responseJson["SSID"] = WiFi.SSID();
                       responseJson["compile_date"] = compile_date;
+                      responseJson["compile_file"] = __FILE__;                      
                       responseJson["sdk_version"] = ESP.getSdkVersion();
                       responseJson["FreeHeap"] = ESP.getFreeHeap();
                       responseJson["MinFreeHeap"] = ESP.getMinFreeHeap();
@@ -901,16 +1262,35 @@ void setup()
                       responseJson["FreePsram"] = ESP.getFreePsram();
                       responseJson["MinFreePsram"] = ESP.getMinFreePsram();
 #endif
+
+                      // // Approximately 40 bytes per task should be sufficient.
+                      // char* buff = (char*)malloc(uxTaskGetNumberOfTasks() * 42);
+                      // vTaskList(buff);
+                      // responseJson["TaskList"] = buff;  
+                      // Serial.println(buff);
+                      // free(buff);
+                      // responseJson["TaskGetNumberOfTasks"] = uxTaskGetNumberOfTasks();
+                      // responseJson["MAIN"]["StackHighWaterMark"] = uxTaskGetStackHighWaterMark(main_task_handle);
+                      // responseJson["MAIN"]["TaskGetName"] = pcTaskGetName(main_task_handle);
+                                              
                       if (LittleFS.begin(true)) {    
                         responseJson["LittleFSTotal"] = LittleFS.totalBytes();
                         responseJson["LittleFSUsed"] = LittleFS.usedBytes();
                         LittleFS.end();
                       }
 
+                      if (GPIO_PA_EN_EXTERNAL != GPIO_NUM_NC)
+                      {
+                        responseJson["GPIO_PA_EN_EXTERNAL"] = digitalRead(GPIO_PA_EN_EXTERNAL);
+                      }
+
                       responseJson["gmtOffset_sec"] = gmtOffset_sec;
                       responseJson["daylightOffset_sec"] = daylightOffset_sec;
-                      
+
+#ifdef DACNAME
                       responseJson["DAC"] = DACNAME;
+#endif
+
                       responseJson["PIO_ENV"] = PIO_ENV;
                       responseJson["uptime"] = millis();
                       responseJson["resetReason"] = reason;
@@ -967,190 +1347,307 @@ void setup()
                           if (foundSSD1306Display)
                           {
                             int mapped = map((progress / (total / 100)), 0, 100, 0, _screen_width);
-                            for (int y = _screen_height - 3; y < _screen_height; y++)
+                            
+                            for (int y = _screen_height - 5; y < _screen_height - 1; y++)
                             {
                               display_ssd1306->drawLine(0, y, mapped, y, WHITE);
                               display_ssd1306->drawLine(mapped + 1, y, _screen_width - 1, y, BLACK);
                             }
+                            display_ssd1306->drawLine(0, _screen_height - 1, _screen_width, _screen_height - 1, WHITE);
                             display_ssd1306->display();
                           } });
-  ArduinoOTA.setHostname(wifiManager.getConfiguredSTASSID().c_str());
+  ArduinoOTA.setHostname(WiFi.getHostname());
   //  ArduinoOTA.setPassword("secretPass");
   ArduinoOTA.begin();
 
-  Serial.printf("Connect to DAC codec... ");
-  while (!dac.begin(IIC_DATA, IIC_CLK))
+  if (configLoaded)
   {
-    Serial.printf("Failed!\n");
-    delay(1000);
-  }
-  Serial.printf("OK\r\n");
 
-  setVolume(volume);
-
-  //  ac.DumpRegisters();
-#ifdef USE_ARDUINO_AUDIO_TOOLS
-
-  AudioToolsLogger.begin(Serial, AudioToolsLogLevel::Warning);
-
-  // // setup output
-  if (GPIO_SPDIFF_OUTPUT != GPIO_NUM_NC)
-  {
-    // hardware similar to https://github.com/pschatzmann/ESP32-A2DP/discussions/137#discussioncomment-2261009
-    auto spdifcfg = spdif.defaultConfig();
-    spdifcfg.copyFrom(info);
-    spdifcfg.buffer_size = 384;
-    spdifcfg.buffer_count = 30;
-    spdifcfg.pin_data = GPIO_SPDIFF_OUTPUT;
-    spdif.begin(spdifcfg);
-    multiOutput.add(out2decSpdif);
-  }
-  else
-  {
-    // setup output
-    auto cfg = i2s.defaultConfig(TX_MODE);
-    cfg.pin_bck = I2S_BCLK;
-    cfg.pin_data = I2S_DOUT;
-    cfg.pin_data_rx = I2S_GPIO_UNUSED;
-    cfg.pin_mck = I2S_MCLK;
-    cfg.pin_ws = I2S_LRC;
-    i2s.begin(cfg);
-    multiOutput.add(outDeci2s);
-  }
-
-  multiOutput.add(outMetadata);
-
-  // setup input
-  // urlStream.begin("https://pschatzmann.github.io/Resources/audio/audio.mp3","audio/mp3");
-  // urlStream.begin("http://regiocast.streamabc.net/regc-boblivesh-mp3-128-1782603?sABC=67n9s8n2%230%23q6osp9r5o1372rpon5s444s16o34pn4q%23fgernzf.enqvbobo.qr&aw_0_1st.playerid=streams.radiobob.de&amsparams=playerid:streams.radiobob.de;skey:1739192482", "audio/mp3");
-
-  // setup metadata
-  outMetadata.setCallback(printMetaData);
-  // outMetadata.begin(urlStream.httpRequest());
-  outMetadata.begin();
-
-  // set up source
-  // source.setTimeout(800);
-  // urlStream.setTimeout(800);
-
-  // setup player
-  // begin is called from changestation
-  // player.begin();
-
-  // setup I2S based on sampling rate provided by decoder
-
-  if (GPIO_SPDIFF_OUTPUT != GPIO_NUM_NC)
-  {
-    out2decSpdif.begin();
-  }
-  else
-  {
-    outDeci2s.begin();
-  }
-#else // USE_ARDUINO_AUDIO_TOOLS
-  audio.setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT, I2S_MCLK);
-  audio.setVolume(15); // 0...21
+#ifndef DAC2USE_MAX98357A
+#ifndef USE_ARDUINO_AUDIO_TOOLS
+    Serial.printf("Connect to DAC codec... ");
+    while (!dac.begin(IIC_DATA, IIC_CLK))
+    {
+      Serial.printf("Failed!\n");
+      delay(1000);
+    }
+    Serial.printf("OK\r\n");
+#ifdef DAC2USE_ES8388
+    Wire.beginTransmission(ES8388_I2C_ADDRESS);
+    Wire.write(ES8388_DACCONTROL2_REGISTER);
+    Wire.write(ES8388_DAC_MCLK_RATIO_128);
+    if (Wire.endTransmission() != 0)
+    {
+      Serial.println("ERROR: Failed to set ES8388 DAC MCLK/Fs ratio to 128");
+    }
+    else
+    {
+      Serial.println("ES8388 DAC MCLK/Fs ratio set to 128");
+    }
+#endif
+#endif
 #endif
 
-  // audio.connecttoFS(SD, "/320k_test.mp3");
-  // audio.connecttoSD("/Banana Boat Song - Harry Belafonte.mp3");
-  // audio.connecttohost("http://s1-webradio.antenne.de/oldie-antenne");
-  // audio.connecttohost("https://live-bauerno.sharp-stream.com/radiorock_no_mp3?direct=true");
-  // audio.connecttohost("http://dg-rbb-http-dus-dtag-cdn.cast.addradio.de/rbb/antennebrandenburg/live/mp3/128/stream.mp3");
-  // audio.connecttospeech("Wenn die Hunde schlafen, kann der Wolf gut Schafe stehlen.", "de");
+    setVolume(volume);
 
-  if (ROTARY_ENCODER_A_CLK_PIN != GPIO_NUM_NC && ROTARY_ENCODER_A_CLK_PIN != GPIO_NUM_NC)
-  {
-    rotaryEncoder.attachHalfQuad(ROTARY_ENCODER_B_DT_PIN, ROTARY_ENCODER_A_CLK_PIN);
-    rotaryEncoder.setCount(0);
-  }
+    //  ac.DumpRegisters();
+#ifdef USE_ARDUINO_AUDIO_TOOLS
 
-  if (ROTARY_ENCODER_BUTTON_PIN != GPIO_NUM_NC)
-  {
-    pinMode(ROTARY_ENCODER_BUTTON_PIN, INPUT_PULLUP);
-  }
+    AudioToolsLogger.begin(Serial, AudioToolsLogLevel::Warning);
 
-  if (GPIO_PA_EN_EXTERNAL != GPIO_NUM_NC)
-  {
-    pinMode(GPIO_PA_EN_EXTERNAL, INPUT_PULLUP);
-  }
+    // // setup output
+    if (GPIO_SPDIFF_OUTPUT != GPIO_NUM_NC)
+    {
+      Serial.printf("SPDIFF Setup...\r\n");
+      // hardware similar to https://github.com/pschatzmann/ESP32-A2DP/discussions/137#discussioncomment-2261009
+      auto spdifcfg = spdif.defaultConfig();
+      spdifcfg.copyFrom(info);
+      spdifcfg.buffer_size = 384;
+      spdifcfg.buffer_count = 30;
+      // spdifcfg.pin_bck = I2S_BCLK;
+      // spdifcfg.pin_data_rx = I2S_GPIO_UNUSED;
+      // spdifcfg.pin_mck = I2S_MCLK;
+      // spdifcfg.pin_ws = I2S_LRC;
+      spdifcfg.pin_data = GPIO_SPDIFF_OUTPUT;
+      spdif.begin(spdifcfg);
+      multiOutput.add(out2decSpdif);
+      Serial.printf("SPDIFF Output set to: %d\r\n", GPIO_SPDIFF_OUTPUT);
+    }
+    else
+    {
+#ifndef I2S_BCLK
+#define I2S_BCLK I2S_GPIO_UNUSED
+#endif
+#ifndef I2S_DOUT
+#define I2S_DOUT I2S_GPIO_UNUSED
+#endif
+#ifndef I2S_MCLK
+#define I2S_MCLK I2S_GPIO_UNUSED
+#endif
+#ifndef I2S_LRC
+#define I2S_LRC I2S_GPIO_UNUSED
+#endif
+      // setup output
+      if (I2S_BCLK != I2S_GPIO_UNUSED && I2S_DOUT != I2S_GPIO_UNUSED && I2S_MCLK != I2S_GPIO_UNUSED && I2S_LRC != I2S_GPIO_UNUSED)
+      {
+        auto cfg = i2s.defaultConfig(TX_MODE);
+        cfg.pin_bck = I2S_BCLK;
+        cfg.pin_data = I2S_DOUT;
+        cfg.pin_data_rx = I2S_GPIO_UNUSED;
+        cfg.pin_mck = I2S_MCLK;
+        cfg.pin_ws = I2S_LRC;
+        i2s.begin(cfg);
+        multiOutput.add(outDeci2s);
+      }
+      else
+      {
+        Serial.println("No valid i2s Config - Not configuring any output...");
+      }
+    }
 
+    multiOutput.add(outMetadata);
 
-  memset(lastPlayedUrl, sizeof(lastPlayedUrl), 0);
-  memset(lastPlayedStreamTitle, sizeof(lastPlayedStreamTitle), 0);
+    // setup input
+    // urlStream.begin("https://pschatzmann.github.io/Resources/audio/audio.mp3","audio/mp3");
+    // urlStream.begin("http://regiocast.streamabc.net/regc-boblivesh-mp3-128-1782603?sABC=67n9s8n2%230%23q6osp9r5o1372rpon5s444s16o34pn4q%23fgernzf.enqvbobo.qr&aw_0_1st.playerid=streams.radiobob.de&amsparams=playerid:streams.radiobob.de;skey:1739192482", "audio/mp3");
 
-  // playUrl("http://live-bauerno.sharp-stream.com/radiorock_no_mp3?direct=true");
-  setAmpEnabled(true);
+    // setup metadata
+    outMetadata.setCallback(printMetaData);
+    // outMetadata.begin(urlStream.httpRequest());
+    outMetadata.begin();
 
-  // after restart resume playing where we left
-  if (currentStationNum < 0)
-  {
-    changeStationIndex(0);
-  }
-  else
-  {
-    int realStationNum = currentStationNum;
-    currentStationNum = currentStationNum - 1;
-    changeStationIndex(realStationNum);
-  }
+    // set up source
+    // source.setTimeout(800);
+    // urlStream.setTimeout(800);
+
+    // setup player
+    // begin is called from changestation
+    // player.begin();
+
+    // setup I2S based on sampling rate provided by decoder
+
+    if (GPIO_SPDIFF_OUTPUT != GPIO_NUM_NC)
+    {
+      out2decSpdif.begin();
+    }
+    else
+    {
+      outDeci2s.begin();
+    }
+#else // USE_ARDUINO_AUDIO_TOOLS
+    // audio.setBufsize(64 * 1024); // buffer size in bytes    
+    getAudio().setAudioTaskCore(0); // 0 or 1 --> running your default setup() and loop() on Core 1 (APP_CPU),
+    getAudio().forceMono(FORCE_MONO);
+    if (!getAudio().setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT, I2S_MCLK))
+    {
+      Serial.println("ERROR: Failed to configure I2S output pins");
+    } else {
+      Serial.printf("I2S output pins set to: BCLK: %d LRC: %d DOUT: %d MCLK: %d\r\n", I2S_BCLK, I2S_LRC, I2S_DOUT, I2S_MCLK);
+    }
+    getAudio().setVolume(15); // 0...21
+#endif
+
+    // audio.connecttoFS(SD, "/320k_test.mp3");
+    // audio.connecttoSD("/Banana Boat Song - Harry Belafonte.mp3");
+    // audio.connecttohost("http://s1-webradio.antenne.de/oldie-antenne");
+    // audio.connecttohost("https://live-bauerno.sharp-stream.com/radiorock_no_mp3?direct=true");
+    // audio.connecttohost("http://dg-rbb-http-dus-dtag-cdn.cast.addradio.de/rbb/antennebrandenburg/live/mp3/128/stream.mp3");
+    // audio.connecttospeech("Wenn die Hunde schlafen, kann der Wolf gut Schafe stehlen.", "de");
+
+    if (ROTARY_ENCODER_A_CLK_PIN != GPIO_NUM_NC && ROTARY_ENCODER_B_DT_PIN != GPIO_NUM_NC)
+    {
+      rotaryEncoder.attachHalfQuad(ROTARY_ENCODER_B_DT_PIN, ROTARY_ENCODER_A_CLK_PIN);
+      rotaryEncoder.setCount(0);
+      Serial.printf("ROTARY_ENCODER A_CLK set to: %d B_DT: %d\r\n", ROTARY_ENCODER_A_CLK_PIN, ROTARY_ENCODER_B_DT_PIN);
+    }
+
+    if (ROTARY_ENCODER_BUTTON_PIN != GPIO_NUM_NC)
+    {
+      pinMode(ROTARY_ENCODER_BUTTON_PIN, INPUT_PULLUP);
+      Serial.printf("ROTARY_ENCODER_BUTTON_PIN set to: %d mode: %d\r\n", ROTARY_ENCODER_BUTTON_PIN, INPUT_PULLUP);
+    }
+
+    if (GPIO_PA_EN_EXTERNAL != GPIO_NUM_NC)
+    {
+      pinMode(GPIO_PA_EN_EXTERNAL, GPIO_PA_EN_EXTERNAL_PIN_MODE);
+      Serial.printf("GPIO_PA_EN_EXTERNAL set to: %d mode: %d active when: %d\r\n", GPIO_PA_EN_EXTERNAL, GPIO_PA_EN_EXTERNAL_PIN_MODE, GPIO_PA_EN_EXTERNAL_ACTIVE);
+    }
+
+    if (GPIO_RCSWITCH != GPIO_NUM_NC)
+    {
+      pinMode(GPIO_RCSWITCH, INPUT);
+      rcSwitchReveiver.enableReceive(digitalPinToInterrupt(GPIO_RCSWITCH));
+      Serial.printf("GPIO_RCSWITCH set to: %d\r\n", GPIO_RCSWITCH);
+    }
+
+    memset(lastPlayedUrl, sizeof(lastPlayedUrl), 0);
+    memset(lastPlayedStreamTitle, sizeof(lastPlayedStreamTitle), 0);
+
+    // playUrl("http://live-bauerno.sharp-stream.com/radiorock_no_mp3?direct=true");
+
+    // after restart resume playing where we left
+    if (currentStationNum < 0)
+    {
+      changeStationIndex(0);
+    }
+    else
+    {
+      int realStationNum = currentStationNum;
+      currentStationNum = currentStationNum - 1;
+      changeStationIndex(realStationNum);
+    }
+
+    // finally enable the amp
+    setAmpEnabled(true);
+    Serial.printf("Power amp enable GPIO %d = %d\r\n", GPIO_PA_EN, digitalRead(GPIO_PA_EN));
+  } // configLoaded
 }
 
 //-----------------------------------------------------------------------
 
 void loop()
 {
-#ifdef USE_ARDUINO_AUDIO_TOOLS
-  // player.copy();
-  copier.copy();
-#else  // USE_ARDUINO_AUDIO_TOOLS
-  audio.loop();
-#endif // USE_ARDUINO_AUDIO_TOOLS
-  // button3.loop();
-  // button4.loop();
-  // button5.loop();
-  // button6.loop();
-  ArduinoOTA.handle();
+  // Serial.printf_P(PSTR("FreeHeap:          %3d\r\n"), ESP.getFreeHeap());
+
   ElegantOTA.loop();
+  ArduinoOTA.handle();
 
-  if (foundSSD1306Display)
+  if (configLoaded)
   {
-    getLocalTime(&timeinfo);
-    static uint8_t secondsWhenShown = timeinfo.tm_sec;
-    if (secondsWhenShown != timeinfo.tm_sec)
+#ifdef USE_ARDUINO_AUDIO_TOOLS
+    copier.copy();
+#else  // USE_ARDUINO_AUDIO_TOOLS
+    getAudio().loop();
+#endif // USE_ARDUINO_AUDIO_TOOLS
+    // button3.loop();
+    // button4.loop();
+    // button5.loop();
+    // button6.loop();
+    if (foundSSD1306Display)
     {
-      secondsWhenShown = timeinfo.tm_sec;
-      drawDisplay();
-    }
-  }
-
-  if (GPIO_PA_EN_EXTERNAL != GPIO_NUM_NC)
-  {
-    if (digitalRead(GPIO_PA_EN_EXTERNAL) == LOW)
-    {
-      setAmpEnabled(false);
-    }
-  }
-
-  if (ROTARY_ENCODER_A_CLK_PIN != GPIO_NUM_NC && ROTARY_ENCODER_A_CLK_PIN != GPIO_NUM_NC)
-  {
-    int64_t val = rotaryEncoder.getCount();
-    bool rotaryPressed = false;
-    if (ROTARY_ENCODER_BUTTON_PIN != GPIO_NUM_NC)
-    {
-      // pullup enabled, so level LOW is pressed
-      rotaryPressed = digitalRead(ROTARY_ENCODER_BUTTON_PIN) == LOW;
-    }
-    if (val)
-    {
-      // Serial.printf("encoder: %s %ld\r\n", rotaryPressed ? "T" : "F", val);
-      rotaryEncoder.clearCount();
-      if (rotaryPressed)
+      getLocalTime(&timeinfo);
+      static uint8_t secondsWhenShown = timeinfo.tm_sec;
+      if (secondsWhenShown != timeinfo.tm_sec)
       {
-        changeStationIndex(currentStationNum + val);
+        secondsWhenShown = timeinfo.tm_sec;
+        drawDisplay();
       }
-      else
+    }
+
+    if (GPIO_PA_EN_EXTERNAL != GPIO_NUM_NC)
+    {
+      if ((digitalRead(GPIO_PA_EN_EXTERNAL) != GPIO_PA_EN_EXTERNAL_ACTIVE))
       {
-        setVolume(volume + val);
+        setAmpEnabled(false);
+      }
+    }
+
+    if (GPIO_RCSWITCH != GPIO_NUM_NC)
+    {
+      if (rcSwitchReveiver.available())
+      {
+        // Serial.printf("%lu RC switch recevied: %d\r\n", millis(), rcSwitchReveiver.getReceivedValue());
+        // only recevie signals every 400ms as most RC remotes send a burst of signals 3 times within 300ms
+        if (lastRcSwitchReceived + 400 < millis())
+        {
+          lastRcSwitchReceived = millis();
+
+          if (rcSwitchReveiver.getReceivedValue() == RCSWITCH_VOLDOWN)
+          {
+            actionVolumeDown();
+          }
+          else if (rcSwitchReveiver.getReceivedValue() == RCSWITCH_VOLUP)
+          {
+            actionVolumeUp();
+          }
+          else if (rcSwitchReveiver.getReceivedValue() == RCSWITCH_NEXTSTATION)
+          {
+            changeStationIndex(currentStationNum + 1, true); // wrap
+          }
+          else
+          {
+            Serial.printf("Unknown RC switch value: %d\r\n", rcSwitchReveiver.getReceivedValue());
+            Serial.print("Received ");
+            Serial.print(rcSwitchReveiver.getReceivedValue());
+            Serial.print(" / ");
+            Serial.print(rcSwitchReveiver.getReceivedBitlength());
+            Serial.print("bit ");
+            Serial.print("Protocol: ");
+            Serial.println(rcSwitchReveiver.getReceivedProtocol());
+          }
+        }
+
+        rcSwitchReveiver.resetAvailable();
+      }
+    }
+
+    if (nextMetaDataRetrieve && (nextMetaDataRetrieve < millis()))
+    {
+      nextMetaDataRetrieve = millis() + 30000;
+      getStationMetaDataInfo();
+    }
+
+    if (ROTARY_ENCODER_A_CLK_PIN != GPIO_NUM_NC && ROTARY_ENCODER_A_CLK_PIN != GPIO_NUM_NC)
+    {
+      int64_t val = rotaryEncoder.getCount();
+      bool rotaryPressed = false;
+      if (ROTARY_ENCODER_BUTTON_PIN != GPIO_NUM_NC)
+      {
+        // pullup enabled, so level LOW is pressed
+        rotaryPressed = digitalRead(ROTARY_ENCODER_BUTTON_PIN) == LOW;
+      }
+      if (val)
+      {
+        // Serial.printf("encoder: %s %ld\r\n", rotaryPressed ? "T" : "F", val);
+        rotaryEncoder.clearCount();
+        if (rotaryPressed)
+        {
+          changeStationIndex(currentStationNum + val);
+        }
+        else
+        {
+          setVolume(volume + val);
+        }
       }
     }
   }
@@ -1244,15 +1741,13 @@ void audio_id3data(const char *info)
 }
 void audio_eof_mp3(const char *info)
 { // end of file
-  Serial.print("eof_mp3     ");
-  Serial.println(info);
+  Serial.printf("eof_mp3 %s\r\n", info);
 
   asyncWebSocket.textAll("AEM3\t" + String(info));
 }
 void audio_showstation(const char *info)
 {
-  Serial.print("station     ");
-  Serial.println(info);
+  Serial.printf("station %s\r\n", info);
   strncpy(lastPlayedStation, info, sizeof(lastPlayedStation));
   asyncWebSocket.textAll("ASTA\t" + String(lastPlayedStation));
 
@@ -1260,8 +1755,7 @@ void audio_showstation(const char *info)
 }
 void audio_showstreamtitle(const char *info)
 {
-  Serial.print("streamtitle ");
-  Serial.println(info);
+  Serial.printf("streamtitle %s\r\n", info);
   strncpy(lastPlayedStreamTitle, info, sizeof(lastPlayedStreamTitle));
   asyncWebSocket.textAll("ASTT\t" + String(lastPlayedStreamTitle));
 
@@ -1269,26 +1763,21 @@ void audio_showstreamtitle(const char *info)
 }
 void audio_bitrate(const char *info)
 {
-  Serial.print("bitrate     ");
-  Serial.println(info);
+  Serial.printf("bitrate %s\r\n", info);
 }
 void audio_commercial(const char *info)
 { // duration in sec
-  Serial.print("commercial  ");
-  Serial.println(info);
+  Serial.printf("commercial %s\r\n", info);
 }
 void audio_icyurl(const char *info)
 { // homepage
-  Serial.print("icyurl      ");
-  Serial.println(info);
+  Serial.printf("icyurl %s\r\n", info);
 }
 void audio_lasthost(const char *info)
 { // stream URL played
-  Serial.print("lasthost    ");
-  Serial.println(info);
+  Serial.printf("lasthost %s\r\n", info);
 }
 void audio_eof_speech(const char *info)
 {
-  Serial.print("eof_speech  ");
-  Serial.println(info);
+  Serial.printf("eof_speech %s\r\n", info);
 }
