@@ -282,7 +282,7 @@ time_t parseDateTime(const char *datetime)
 
   // Adjust values for struct tm
   tm.tm_year -= 1900; // Years since 1900
-  tm.tm_mon -= 1;     // Months since January (0–11)
+  tm.tm_mon -= 1;     // Months since January (0&#x2013;11)
   tm.tm_isdst = -1;   // Let system determine DST
 
   return mktime(&tm);
