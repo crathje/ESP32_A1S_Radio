@@ -129,6 +129,28 @@ const char index_html[] PROGMEM = R"rawliteral(
             box-shadow: 0 0 7px #f5a53a80;
         }
 
+        .sd-usage {
+            margin: 8px 2px 12px;
+            color: #bcbfc0;
+            font-size: 11px;
+        }
+
+        .sd-usage-bar {
+            width: 100%;
+            height: 12px;
+            margin-top: 6px;
+            border: 1px solid #171819;
+            border-radius: 2px;
+            background: repeating-linear-gradient(90deg, #17191a 0 8px, #343738 8px 10px);
+        }
+
+        .sd-usage-fill {
+            width: 0;
+            height: 100%;
+            background: linear-gradient(90deg, #bd6426, #f3b84e);
+            box-shadow: 0 0 7px #f5a53a80;
+        }
+
         .centered {
             position: absolute;
             z-index: 1;
@@ -245,6 +267,93 @@ const char index_html[] PROGMEM = R"rawliteral(
         .playStationButton:hover {
             background: #d18d3a;
             color: #17191b;
+        }
+
+        .sd-upload {
+            margin: 8px 0 12px;
+            padding: 14px;
+            border: 1px dashed #9a6b30;
+            border-radius: 4px;
+            color: #bcbfc0;
+            font-size: 12px;
+            text-align: center;
+        }
+
+        .sd-upload.drag-over {
+            border-color: #ffd17a;
+            background: #d18d3a20;
+        }
+
+        .sd-upload input[type="file"] {
+            max-width: 100%;
+            margin-top: 8px;
+            color: #d7d9da;
+        }
+
+        .sd-upload select {
+            max-width: 100%;
+            margin: 0 4px;
+            padding: 5px;
+            border: 1px solid #55595b;
+            border-radius: 3px;
+            background: #17191a;
+            color: #eee;
+        }
+
+        .sd-directory {
+            margin-left: 10px;
+            border-left: 1px solid #ffffff20;
+            padding-left: 8px;
+        }
+
+        .sd-directory.drag-over > .sd-directory-header,
+        .sd-root-directory.drag-over > .sd-directory-header {
+            border-radius: 3px;
+            background: #d18d3a35;
+            outline: 1px dashed #ffd17a;
+        }
+
+        .sd-directory-header {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 7px 9px;
+            border-bottom: 1px solid #ffffff12;
+            color: #e8ad58;
+            font-size: 13px;
+        }
+
+        .sd-directory-title {
+            flex: 1;
+            overflow-wrap: anywhere;
+        }
+
+        .sd-action-button {
+            min-height: 0;
+            padding: 5px 8px;
+            font-size: 11px;
+        }
+
+        button.sd-action-button::after {
+            content: none;
+        }
+
+        .sd-delete-button {
+            min-height: 0;
+            padding: 5px 8px;
+            border-color: #8c4540;
+            background: linear-gradient(#984c45, #612d2a);
+            font-size: 11px;
+        }
+
+        button.sd-delete-button::after {
+            content: none;
+        }
+
+        .sd-delete-button:hover {
+            border-color: #d4776c;
+            background: #984c45;
+            color: #fff;
         }
 
         .aux-controls {
@@ -445,6 +554,287 @@ const char index_html[] PROGMEM = R"rawliteral(
         xhrConfig.open("GET", "http://" + host + "/config.json");
         xhrConfig.send();
 
+        function loadSdFiles(statusMessage) {
+            var sdSection = document.getElementById('sd-section');
+            var sdFilesDiv = document.getElementById('sd-files');
+            var sdFilesStatus = document.getElementById('sd-files-status');
+            var sdUsageLabel = document.getElementById('sd-usage-label');
+            var sdUsageBar = document.getElementById('sd-usage-bar');
+            var sdUsageFill = document.getElementById('sd-usage-fill');
+            sdFilesDiv.textContent = "";
+            var xhrSd = new XMLHttpRequest();
+            xhrSd.addEventListener("load", function () {
+                if (xhrSd.status !== 200) {
+                    return;
+                }
+
+                var sdContent;
+                try {
+                    sdContent = JSON.parse(xhrSd.responseText);
+                } catch (error) {
+                    return;
+                }
+                if (!sdContent || !Array.isArray(sdContent.files)) {
+                    return;
+                }
+
+                sdSection.style.display = "";
+                var totalBytes = Number(sdContent.totalBytes);
+                var usedBytes = Number(sdContent.usedBytes);
+                if (totalBytes > 0 && isFinite(usedBytes) && usedBytes >= 0) {
+                    var usedPercent = Math.min(100, usedBytes / totalBytes * 100);
+                    sdUsageLabel.textContent = formatBytes(usedBytes) + " used of "
+                        + formatBytes(totalBytes) + " (" + usedPercent.toFixed(1) + "%)";
+                    sdUsageBar.setAttribute('aria-valuenow', usedPercent.toFixed(1));
+                    sdUsageBar.setAttribute('aria-valuetext', sdUsageLabel.textContent);
+                    sdUsageFill.style.width = usedPercent + "%";
+                } else {
+                    sdUsageLabel.textContent = "SD card usage unavailable.";
+                    sdUsageBar.setAttribute('aria-valuenow', "0");
+                    sdUsageBar.setAttribute('aria-valuetext', sdUsageLabel.textContent);
+                    sdUsageFill.style.width = "0";
+                }
+
+                var files = sdContent.files;
+                var directories = Array.isArray(sdContent.directories) ? sdContent.directories : [];
+                if (files.length === 0 && directories.length === 0) {
+                    sdFilesStatus.textContent = statusMessage || "No files or folders found.";
+                    return;
+                }
+
+                sdFilesStatus.textContent = statusMessage || "";
+                var rootDirectory = { path: "/", children: Object.create(null), files: [] };
+                function ensureDirectory(directoryPath) {
+                    var currentDirectory = rootDirectory;
+                    var currentPath = "";
+                    directoryPath.split('/').forEach(function (part) {
+                        if (!part) {
+                            return;
+                        }
+                        currentPath += "/" + part;
+                        if (!currentDirectory.children[part]) {
+                            currentDirectory.children[part] = {
+                                path: currentPath,
+                                children: Object.create(null),
+                                files: []
+                            };
+                        }
+                        currentDirectory = currentDirectory.children[part];
+                    });
+                    return currentDirectory;
+                }
+
+                directories.forEach(function (directoryPath) {
+                    ensureDirectory(directoryPath);
+                });
+                files.forEach(function (filePath) {
+                    var separator = filePath.lastIndexOf('/');
+                    var parentPath = separator > 0 ? filePath.substring(0, separator) : "/";
+                    ensureDirectory(parentPath).files.push(filePath);
+                });
+
+                var uploadFolder = document.getElementById('sd-upload-folder');
+                uploadFolder.textContent = "";
+                var rootOption = document.createElement('option');
+                rootOption.value = "/";
+                rootOption.textContent = "SD card root";
+                uploadFolder.appendChild(rootOption);
+                function appendFolderOptions(directory) {
+                    Object.keys(directory.children).sort().forEach(function (name) {
+                        var child = directory.children[name];
+                        var option = document.createElement('option');
+                        option.value = child.path;
+                        option.textContent = child.path;
+                        uploadFolder.appendChild(option);
+                        appendFolderOptions(child);
+                    });
+                }
+                appendFolderOptions(rootDirectory);
+
+                function createFolderButton(parentPath) {
+                    var button = document.createElement('button');
+                    button.type = 'button';
+                    button.className = 'sd-action-button';
+                    button.textContent = '+ Folder';
+                    button.setAttribute('aria-label', 'Create folder in ' + parentPath);
+                    button.onclick = function () {
+                        var folderName = window.prompt('New folder name in ' + parentPath + ':');
+                        if (folderName === null || folderName.trim() === "") {
+                            return;
+                        }
+
+                        var xhrFolder = new XMLHttpRequest();
+                        xhrFolder.addEventListener("load", function () {
+                            if (xhrFolder.status === 200) {
+                                loadSdFiles("Created folder " + folderName + ".");
+                            } else {
+                                sdFilesStatus.textContent = xhrFolder.responseText || "Could not create folder.";
+                            }
+                        });
+                        xhrFolder.addEventListener("error", function () {
+                            sdFilesStatus.textContent = "Could not reach the radio.";
+                        });
+                        xhrFolder.open("POST", "http://" + host + "/sd-create-folder?path="
+                            + encodeURIComponent(parentPath) + "&name=" + encodeURIComponent(folderName.trim()), true);
+                        xhrFolder.send();
+                    };
+                    return button;
+                }
+
+                function renderFile(filePath, parent) {
+                    var singleFileContainer = document.createElement('div');
+                    singleFileContainer.className = 'singleStationContainer';
+
+                    var isMp3 = filePath.toLowerCase().endsWith('.mp3');
+                    if (isMp3) {
+                        var playButton = document.createElement('div');
+                        playButton.innerHTML = '&#x25B6;';
+                        playButton.className = 'playStationButton';
+                        playButton.onclick = function () {
+                            var xhrPlay = new XMLHttpRequest();
+                            xhrPlay.timeout = 5000;
+                            xhrPlay.addEventListener("load", function () {
+                                sdFilesStatus.textContent = xhrPlay.status === 200
+                                    ? "Playing " + filePath
+                                    : "Could not play " + filePath;
+                            });
+                            xhrPlay.addEventListener("error", function () {
+                                sdFilesStatus.textContent = "Could not reach the radio.";
+                            });
+                            xhrPlay.open("GET", "http://" + host + "/playsd?file=" + encodeURIComponent(filePath), true);
+                            xhrPlay.send();
+                        };
+                        singleFileContainer.appendChild(playButton);
+                    }
+
+                    var filename = document.createElement('div');
+                    filename.className = isMp3 ? 'station' : 'sd-directory-title';
+                    filename.textContent = filePath.substring(filePath.lastIndexOf('/') + 1);
+                    filename.title = filePath;
+                    if (isMp3) {
+                        filename.onclick = playButton.onclick;
+                    }
+
+                    var deleteButton = document.createElement('button');
+                    deleteButton.type = 'button';
+                    deleteButton.className = 'sd-delete-button';
+                    deleteButton.innerHTML = '&#x1F5D1;';
+                    deleteButton.setAttribute('aria-label', 'Delete ' + filePath);
+                    deleteButton.onclick = function () {
+                        if (!window.confirm('Are you sure you want to delete "' + filePath + '"?')) {
+                            return;
+                        }
+
+                        var xhrDelete = new XMLHttpRequest();
+                        xhrDelete.addEventListener("load", function () {
+                            if (xhrDelete.status === 200) {
+                                loadSdFiles("Deleted " + filePath + ".");
+                            } else {
+                                sdFilesStatus.textContent = "Could not delete " + filePath + ".";
+                            }
+                        });
+                        xhrDelete.addEventListener("error", function () {
+                            sdFilesStatus.textContent = "Could not reach the radio.";
+                        });
+                        xhrDelete.open("POST", "http://" + host + "/sd-delete?file=" + encodeURIComponent(filePath), true);
+                        xhrDelete.send();
+                    };
+
+                    singleFileContainer.appendChild(filename);
+                    singleFileContainer.appendChild(deleteButton);
+                    parent.appendChild(singleFileContainer);
+                }
+
+                function renderDirectory(directory, parent, isRoot) {
+                    var directoryContainer = document.createElement('div');
+                    directoryContainer.className = isRoot ? 'sd-root-directory' : 'sd-directory';
+                    directoryContainer.addEventListener('dragover', function (event) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        directoryContainer.classList.add('drag-over');
+                    });
+                    directoryContainer.addEventListener('dragleave', function (event) {
+                        event.stopPropagation();
+                        if (!event.relatedTarget || !directoryContainer.contains(event.relatedTarget)) {
+                            directoryContainer.classList.remove('drag-over');
+                        }
+                    });
+                    directoryContainer.addEventListener('drop', function (event) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        directoryContainer.classList.remove('drag-over');
+                        uploadSdFile(event.dataTransfer.files[0], directory.path);
+                    });
+
+                    var header = document.createElement('div');
+                    header.className = 'sd-directory-header';
+                    var title = document.createElement('div');
+                    title.className = 'sd-directory-title';
+                    title.textContent = isRoot ? "SD card root" : directory.path.substring(directory.path.lastIndexOf('/') + 1);
+                    header.appendChild(title);
+                    header.appendChild(createFolderButton(directory.path));
+                    directoryContainer.appendChild(header);
+
+                    Object.keys(directory.children).sort().forEach(function (name) {
+                        renderDirectory(directory.children[name], directoryContainer, false);
+                    });
+                    directory.files.sort().forEach(function (filePath) {
+                        renderFile(filePath, directoryContainer);
+                    });
+                    parent.appendChild(directoryContainer);
+                }
+
+                renderDirectory(rootDirectory, sdFilesDiv, true);
+            });
+            xhrSd.addEventListener("error", function () {
+                sdSection.style.display = "none";
+            });
+            xhrSd.open("GET", "http://" + host + "/sd-content", true);
+            xhrSd.send();
+        }
+
+        function uploadSdFile(file, targetFolder) {
+            if (!file) {
+                return;
+            }
+
+            var sdFilesStatus = document.getElementById('sd-files-status');
+            var uploadFolder = targetFolder || document.getElementById('sd-upload-folder').value;
+            var xhrUpload = new XMLHttpRequest();
+            xhrUpload.upload.addEventListener("progress", function (event) {
+                if (event.lengthComputable) {
+                    var progress = Math.round(event.loaded / event.total * 100);
+                    sdFilesStatus.textContent = "Uploading " + file.name + " (" + progress + "%)...";
+                }
+            });
+            xhrUpload.addEventListener("load", function () {
+                if (xhrUpload.status === 200) {
+                    loadSdFiles("Uploaded " + file.name + " to "
+                        + (uploadFolder === "/" ? "SD card root" : uploadFolder) + ".");
+                } else {
+                    sdFilesStatus.textContent = "Upload failed: " + (xhrUpload.responseText || file.name);
+                }
+            });
+            xhrUpload.addEventListener("error", function () {
+                sdFilesStatus.textContent = "Could not reach the radio.";
+            });
+
+            var formData = new FormData();
+            formData.append('file', file, file.name);
+            xhrUpload.open("POST", "http://" + host + "/sd-upload?path=" + encodeURIComponent(uploadFolder), true);
+            xhrUpload.send(formData);
+        }
+
+        function formatBytes(bytes) {
+            var units = ['B', 'KB', 'MB', 'GB', 'TB'];
+            var unitIndex = 0;
+            while (bytes >= 1024 && unitIndex < units.length - 1) {
+                bytes /= 1024;
+                unitIndex++;
+            }
+            return (unitIndex === 0 ? bytes : bytes.toFixed(1)) + ' ' + units[unitIndex];
+        }
+
         function volumeSliderOnChange(val) {
             //document.getElementById('textInput').value=val; 
             var xhrData = new XMLHttpRequest();
@@ -467,9 +857,30 @@ const char index_html[] PROGMEM = R"rawliteral(
             xhrData.open("GET", "http://" + host + "/data.json");
             xhrData.send();
         }
-        loadFooter()
         const interval = setInterval(loadFooter, 10 * 1000);
 
+        document.addEventListener('DOMContentLoaded', function() {     
+            loadSdFiles();
+            var sdDropZone = document.getElementById('sd-drop-zone');
+            var sdUploadInput = document.getElementById('sd-upload-input');
+            sdUploadInput.addEventListener('change', function () {
+                uploadSdFile(sdUploadInput.files[0]);
+                sdUploadInput.value = "";
+            });
+            sdDropZone.addEventListener('dragover', function (event) {
+                event.preventDefault();
+                sdDropZone.classList.add('drag-over');
+            });
+            sdDropZone.addEventListener('dragleave', function () {
+                sdDropZone.classList.remove('drag-over');
+            });
+            sdDropZone.addEventListener('drop', function (event) {
+                event.preventDefault();
+                sdDropZone.classList.remove('drag-over');
+                uploadSdFile(event.dataTransfer.files[0]);
+            });
+            loadFooter()
+        });
     </script>
 </head>
 
@@ -501,6 +912,27 @@ const char index_html[] PROGMEM = R"rawliteral(
         </div>
         <div class="section-label">Preset stations</div>
         <div id="stations"></div>
+        <div id="sd-section" style="display: none;">
+            <div class="section-label">SD card files</div>
+            <div class="sd-usage">
+                <div id="sd-usage-label"></div>
+                <div id="sd-usage-bar" class="sd-usage-bar" role="progressbar" aria-label="SD card storage"
+                    aria-valuemin="0" aria-valuemax="100">
+                    <div id="sd-usage-fill" class="sd-usage-fill"></div>
+                </div>
+            </div>
+            <div id="sd-files-status" class="smalllcd"></div>
+            <div id="sd-drop-zone" class="sd-upload">
+                Drop a file here or choose a file to upload.
+                <label for="sd-upload-folder">Upload to
+                    <select id="sd-upload-folder">
+                        <option value="/">SD card root</option>
+                    </select>
+                </label>
+                <input id="sd-upload-input" type="file" aria-label="Choose a file to upload">
+            </div>
+            <div id="sd-files"></div>
+        </div>
         <div class="aux-controls">
             <div class="section-label">Tune to URL</div>
             <form action="playurl" target="dummy">
@@ -509,11 +941,13 @@ const char index_html[] PROGMEM = R"rawliteral(
             </form>
         </div>
         <div class="utility-links">
+            <a href="https://github.com/crathje/ESP32_A1S_Radio">github</a> &#x00B7;
             <a href="/config">config</a> &#x00B7;
             <a href="/update">update</a> &#x00B7;
             <a href="/data.json">data</a> &#x00B7;
-            <a href="/resetwifi">reset WiFi</a> &#x00B7;
-            amp <a href="/amp?enable=1">on</a>/<a href="/amp?enable=0">off</a>
+            <a href="/sd-content">SD Content</a> &#x00B7;
+            <a href="/resetwifi">reset WiFi</a> &#x00B7;            
+            amp <a href="/amp?enable=1">on</a>/<a href="/amp?enable=0">off</a>            
         </div>
         <div id="footer"></div>
     </main>
@@ -523,7 +957,7 @@ const char index_html[] PROGMEM = R"rawliteral(
 
 </html>
     )rawliteral";
-    
+
 #define _DEFAULT_GPIO_SPDIFF_OUTPUT 12
 // YB-ESP32-S3-AMP
 // "IIC_EXTERNAL_CLK": 10,
@@ -534,7 +968,7 @@ const char index_html[] PROGMEM = R"rawliteral(
 // "ROTARY_ENCODER_STEPS": 2,
 // "volume": 10,
 
-    const char _DEFAULT_CONFIG[] PROGMEM = R"rawliteral(
+const char _DEFAULT_CONFIG[] PROGMEM = R"rawliteral(
 {
   "volume": 60,
   "hostname": "",
@@ -598,5 +1032,5 @@ const char index_html[] PROGMEM = R"rawliteral(
   ]
 }
 )rawliteral";
-    
+
 #endif

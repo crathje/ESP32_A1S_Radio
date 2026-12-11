@@ -7,10 +7,13 @@
 #ifndef DAC2USE_ES8388
 #ifndef DAC2USE_AC101
 #ifndef DAC2USE_MAX98357A
+#ifndef DAC2USE_TLV320
 #ifndef USE_ARDUINO_AUDIO_TOOLS
-#define DAC2USE_ES8388 1
+// #define DAC2USE_ES8388 1
 // #define DAC2USE_AC101 1
 // #define DAC2USE_MAX98357A 1
+#define DAC2USE_TLV320
+#endif
 #endif
 #endif
 #endif
@@ -32,6 +35,12 @@
 #define MINVOLUME 0
 // not special DAC commands available, fake it till you make it
 #endif
+#ifdef DAC2USE_TLV320
+#define DACNAME "TLV320DAC3101"
+#include <TLV320DAC3101.h>
+TLV320DAC3101 dac;
+tlv320_init_config_t cfg;
+#endif
 
 #ifndef MAXVOLUME
 #define MAXVOLUME 100
@@ -49,6 +58,7 @@
 #include <LittleFS.h>
 #include <HTTPClient.h>
 #include <SD.h>
+#include "ff.h"
 #include <time.h>
 // #include <SPIFFS.h>
 #include "main.h"
@@ -118,10 +128,17 @@ RTC_NOINIT_ATTR int currentStationNum;
 // Button2 button3, button4;
 
 // SPI GPIOs
+#ifdef DAC2USE_TLV320
+#define SD_CS SS
+#define SPI_MOSI MOSI
+#define SPI_MISO MISO
+#define SPI_SCK SCK
+#else
 #define SD_CS 13
 #define SPI_MOSI 15
 #define SPI_MISO 2
 #define SPI_SCK 14
+#endif
 
 #ifdef DAC2USE_AC101
 // I2S GPIOs, the names refer on AC101, AS1 Audio Kit V2.2 2379
@@ -153,6 +170,15 @@ constexpr uint8_t ES8388_DAC_MCLK_RATIO_128 = 0x00;
 #define I2S_DOUT 7
 #endif
 
+#ifdef DAC2USE_TLV320
+// e.g. https://github.com/espressif/arduino-esp32/blob/master/variants/yb_esp32s3_dac/pins_arduino.h
+#define I2S_DSIN -1 // pin not used
+// #define I2S_BCLK I2S_BCLK // already defined
+#define I2S_LRC I2S_LRCLK
+#define I2S_MCLK -1 // pin not used
+#define I2S_DOUT 7
+#endif
+
 #ifdef USE_ARDUINO_AUDIO_TOOLS
 #define I2S_DSIN -1 // pin not used
 #define I2S_BCLK 5
@@ -177,7 +203,12 @@ int8_t IIC_EXTERNAL_DATA = 18;
 int IIC_EXTERNAL_DATA_FREQ = 400000;
 
 // amplifier enable
+#ifndef DAC2USE_TLV320
 #define GPIO_PA_EN 21
+#else
+// the yellobyte YB-ESP32-S3-DAC board has a TLV320 DAC with integrated amplifier and the 21 pin is used for TLV_RESET
+#define GPIO_PA_EN GPIO_NUM_NC
+#endif
 
 int8_t ROTARY_ENCODER_A_CLK_PIN = 22;
 int8_t ROTARY_ENCODER_B_DT_PIN = 19;
@@ -208,6 +239,7 @@ uint8_t GPIO_PA_EN_EXTERNAL_PIN_MODE = INPUT_PULLUP;
 uint8_t GPIO_PA_EN_EXTERNAL_ACTIVE = HIGH;
 uint8_t FORCE_MONO = false;
 uint8_t ENABLE_SD_CARD = false;
+bool foundSDCard = false;
 String TIMEZONE_STRING = "Europe%2FBerlin";
 #ifdef USE_ARDUINO_AUDIO_TOOLS
 
@@ -282,7 +314,7 @@ time_t parseDateTime(const char *datetime)
 
   // Adjust values for struct tm
   tm.tm_year -= 1900; // Years since 1900
-  tm.tm_mon -= 1;     // Months since January (0&#x2013;11)
+  tm.tm_mon -= 1;     // Months since January (0-11)
   tm.tm_isdst = -1;   // Let system determine DST
 
   return mktime(&tm);
@@ -352,6 +384,91 @@ boolean loadConfigFromFlash()
   Serial.printf("configLoaded: %d size: %d stations: %d\r\n", configLoaded, configJSON.size(), configJSON["stations"].size());
   return configLoaded;
 }
+
+void collectSdContent(File &directory, JsonArray &directories, JsonArray &files)
+{
+  File entry = directory.openNextFile();
+  while (entry)
+  {
+    FILINFO info;
+    String path = entry.path();
+    FRESULT result = f_stat(entry.path(), &info);
+    String filename = path.substring(path.lastIndexOf('/') + 1);
+    filename.toLowerCase();
+
+    bool hiddenEntry = filename.startsWith(".") ||
+                       (result == FR_OK && ((info.fattrib & AM_HID) || (info.fattrib & AM_SYS))); // hidden or system file
+                                                                                                  //  filename == "wpsettings.dat" ||
+                                                                                                  //  filename == "system volume information" ||
+                                                                                                  //  filename == "indexervolumeguid" ||
+                                                                                                  //  filename == "$recycle.bin" ||
+                                                                                                  //  filename == "desktop.ini" ||
+                                                                                                  //  filename == "thumbs.db"
+
+    if (!hiddenEntry && entry.isDirectory())
+    {
+      directories.add(path);
+      collectSdContent(entry, directories, files);
+    }
+    else if (!hiddenEntry)
+    {
+      files.add(path);
+    }
+    entry.close();
+    entry = directory.openNextFile();
+  }
+}
+
+bool isValidSdPath(const String &path)
+{
+  if (!path.startsWith("/") || path.indexOf('\\') >= 0)
+  {
+    return false;
+  }
+  if (path == "/")
+  {
+    return true;
+  }
+  if (path.endsWith("/"))
+  {
+    return false;
+  }
+
+  int componentStart = 1;
+  while (componentStart < path.length())
+  {
+    int componentEnd = path.indexOf('/', componentStart);
+    if (componentEnd < 0)
+    {
+      componentEnd = path.length();
+    }
+    String component = path.substring(componentStart, componentEnd);
+    if (component.isEmpty() || component == "." || component == "..")
+    {
+      return false;
+    }
+    componentStart = componentEnd + 1;
+  }
+  return true;
+}
+
+bool isValidSdMp3Path(const String &path)
+{
+  String lowercasePath = path;
+  lowercasePath.toLowerCase();
+  return isValidSdPath(path) && path != "/" && lowercasePath.endsWith(".mp3");
+}
+
+struct SdUploadState
+{
+  File file;
+  String path;
+  const char *errorMessage;
+  int status;
+  bool created;
+
+  SdUploadState() : errorMessage(nullptr), status(200), created(false) {}
+};
 
 void setAmpEnabled(boolean enable)
 {
@@ -469,6 +586,22 @@ void setVolume(int value, boolean justTemporary = false)
   getAudio().setVolume(volume);
 #endif
 
+#ifdef DAC2USE_TLV320
+  // activate headphone output and set headphone volume
+  if (!dac.configHeadphoneOutput(true,  // enable headphone output
+                                 false, // HP(L/R) output driver acts as headphone driver
+                                 map(volume, 0, MAXVOLUME, 0, 127)))
+  { // set volume (allowed range: 0(quiet)...127(loud))
+    Serial.println("Failed to configure headphone output!");
+  }
+
+  // activate speaker output and set speaker volume
+  if (!dac.configSpeakerOutput(true, // enable speaker output
+                               map(volume, 0, MAXVOLUME, 0, 127)))
+  { // set volume (allowed range: 0(quiet)...127(loud))
+    Serial.println("Failed to configure speaker output!");
+  }
+#endif
   if (!justTemporary)
   {
     asyncWebSocket.textAll("V\t" + String(volume) + "\t" + String(MAXVOLUME));
@@ -1030,40 +1163,50 @@ void setup()
     GPIO_PA_EN_EXTERNAL_PIN_MODE = loadIntFromConfig("GPIO_PA_EN_EXTERNAL_PIN_MODE", GPIO_PA_EN_EXTERNAL_PIN_MODE);
     GPIO_PA_EN_EXTERNAL_ACTIVE = loadIntFromConfig("GPIO_PA_EN_EXTERNAL_ACTIVE", GPIO_PA_EN_EXTERNAL_ACTIVE);
     FORCE_MONO = loadIntFromConfig("FORCE_MONO", FORCE_MONO);
-    ENABLE_SD_CARD = loadIntFromConfig("ENABLE_SD_CARD", FORCE_MONO);
+    ENABLE_SD_CARD = loadIntFromConfig("ENABLE_SD_CARD", ENABLE_SD_CARD);
     TIMEZONE_STRING = loadStringFromConfig("TIMEZONE_STRING", TIMEZONE_STRING);
 
     if (IIC_EXTERNAL_DATA != GPIO_NUM_NC && IIC_EXTERNAL_CLK != GPIO_NUM_NC)
     {
       Serial.printf("Starting 2nd I2C on data: %d clk: %d...", IIC_EXTERNAL_DATA, IIC_EXTERNAL_CLK);
-      I2C_2.begin(IIC_EXTERNAL_DATA, IIC_EXTERNAL_CLK, IIC_EXTERNAL_DATA_FREQ);
-      Serial.printf("OK\r\n");
 
-      Serial.println();
-      Serial.println("I2C scanner. Scanning ...");
-      uint8_t count = 0;
+      // if (!getAudio().setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT, I2S_MCLK))
+      if (IIC_EXTERNAL_DATA == I2S_BCLK || IIC_EXTERNAL_DATA == I2S_LRC || IIC_EXTERNAL_DATA == I2S_DOUT || IIC_EXTERNAL_DATA == I2S_MCLK ||
+          IIC_EXTERNAL_CLK == I2S_BCLK || IIC_EXTERNAL_CLK == I2S_LRC || IIC_EXTERNAL_CLK == I2S_DOUT || IIC_EXTERNAL_CLK == I2S_MCLK)
+      {
+        Serial.printf("I2C pins conflict with audio pins, skipping...\r\n");
+      }
+      else
+      {
+        I2C_2.begin(IIC_EXTERNAL_DATA, IIC_EXTERNAL_CLK, IIC_EXTERNAL_DATA_FREQ);
+        Serial.printf("OK\r\n");
+
+        Serial.println();
+        Serial.println("I2C scanner. Scanning ...");
+        uint8_t count = 0;
 
 #define MIN_I2C_DEVICE_ADDR 8
 #define MAX_I2C_DEVICE_ADDR 120
-      // for (uint8_t i = MIN_I2C_DEVICE_ADDR; i < MAX_I2C_DEVICE_ADDR; i++)
-      for (uint8_t i = SSD1306_ADDRESS; i < SSD1306_ADDRESS + 1; i++)
-      {
-        I2C_2.beginTransmission(i);
-        if (I2C_2.endTransmission() == 0)
+        // for (uint8_t i = MIN_I2C_DEVICE_ADDR; i < MAX_I2C_DEVICE_ADDR; i++)
+        for (uint8_t i = SSD1306_ADDRESS; i < SSD1306_ADDRESS + 1; i++)
         {
-          Serial.printf("Found 0x%02x\r\n", i);
-          if (i == SSD1306_ADDRESS)
+          I2C_2.beginTransmission(i);
+          if (I2C_2.endTransmission() == 0)
           {
-            foundSSD1306Display = true;
-            display_ssd1306 = new Adafruit_SSD1306(_screen_width, _screen_height, &I2C_2, -1);
+            Serial.printf("Found 0x%02x\r\n", i);
+            if (i == SSD1306_ADDRESS)
+            {
+              foundSSD1306Display = true;
+              display_ssd1306 = new Adafruit_SSD1306(_screen_width, _screen_height, &I2C_2, -1);
+            }
+          }
+          else
+          {
+            // Serial.printf("Absent 0x%02x", i);
           }
         }
-        else
-        {
-          // Serial.printf("Absent 0x%02x", i);
-        }
+        Serial.printf("DONE\r\n");
       }
-      Serial.printf("DONE\r\n");
     }
 
     if (foundSSD1306Display)
@@ -1108,13 +1251,22 @@ void setup()
 
     if (ENABLE_SD_CARD)
     {
+      SPIClass *spi_onboardSD;
+#ifdef DAC2USE_TLV320
+      spi_onboardSD = new SPIClass(FSPI);
+#else
+      spi_onboardSD = new SPIClass(SPI);
+#endif
+
+      Serial.printf("Starting SD Card on CS: %d SCK: %d, MISO: %d, MOSI: %d\r\n", SD_CS, SPI_SCK, SPI_MISO, SPI_MOSI);
       pinMode(SD_CS, OUTPUT);
       digitalWrite(SD_CS, HIGH);
-      SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI);
-      SPI.setFrequency(1000000);
+      spi_onboardSD->begin(SPI_SCK, SPI_MISO, SPI_MOSI);
+      spi_onboardSD->setFrequency(1000000);
 
       Serial.println(F("===== SD CARD INFO ====="));
-      if (SD.begin(SD_CS))
+      foundSDCard = SD.begin(SD_CS, *spi_onboardSD);
+      if (foundSDCard)
       {
         Serial.printf_P(PSTR("cardType:   %d\r\n"), SD.cardType());
         Serial.printf_P(PSTR("cardSize:   %lld\r\n"), SD.cardSize());
@@ -1214,6 +1366,64 @@ void setup()
         return;
       }
       request->send(200, "text/plain", "FAILED"); });
+  asyncWebServer.on("/playsd", HTTP_GET, [](AsyncWebServerRequest *request)
+                    {
+                      if (!foundSDCard)
+                      {
+                        request->send(503, "text/plain", "SD card is disabled or unavailable");
+                        return;
+                      }
+
+                      if (!request->hasParam("file"))
+                      {
+                        request->send(400, "text/plain", "Missing file path");
+                        return;
+                      }
+
+                      String path = request->getParam("file")->value();
+                      if (!isValidSdMp3Path(path))
+                      {
+                        request->send(400, "text/plain", "Invalid MP3 path");
+                        return;
+                      }
+
+                      File sdFile = SD.open(path.c_str(), FILE_READ);
+                      if (!sdFile || sdFile.isDirectory())
+                      {
+                        if (sdFile)
+                        {
+                          sdFile.close();
+                        }
+                        request->send(404, "text/plain", "MP3 file not found");
+                        return;
+                      }
+                      sdFile.close();
+
+#ifdef USE_ARDUINO_AUDIO_TOOLS
+                      request->send(501, "text/plain", "SD playback is not supported by the AudioTools backend");
+#else
+                      String playbackPath = path;
+                      int extensionStart = playbackPath.length() - 4;
+                      playbackPath[extensionStart + 1] = 'm';
+                      playbackPath[extensionStart + 2] = 'p';
+                      playbackPath[extensionStart + 3] = '3';
+                      if (!getAudio().connecttoFS(SD, playbackPath.c_str()))
+                      {
+                        request->send(500, "text/plain", "Failed to start SD playback");
+                        return;
+                      }
+                      lastPlayedStationMetaDataUrl[0] = 0;
+                      nextMetaDataRetrieve = 0;
+                      currentStationNum = -1;
+                      String filename = path.substring(path.lastIndexOf('/') + 1);
+                      String currentPlaying = "SD: " + path;
+                      snprintf(lastPlayedUrl, sizeof(lastPlayedUrl), "%s", currentPlaying.c_str());
+                      asyncWebSocket.textAll("C\t" + currentPlaying);
+                      audio_showstation("SD card");
+                      audio_showstreamtitle(filename.c_str());
+                      request->send(200, "text/plain", "OK");
+#endif
+                    });
   asyncWebServer.on("/volume", HTTP_GET, [](AsyncWebServerRequest *request)
                     {
         if (request->hasParam("v")) {
@@ -1244,6 +1454,239 @@ void setup()
     wifiManager.resetSettings(); });
 
 #endif // USE_ETHERNET
+  asyncWebServer.on("/sd-content", HTTP_GET, [](AsyncWebServerRequest *request)
+                    {
+                      if (!foundSDCard)
+                      {
+                        request->send(503, "application/json", "{\"error\":\"SD card is disabled or unavailable\"}");
+                        return;
+                      }
+
+                      File root = SD.open("/");
+                      if (!root || !root.isDirectory())
+                      {
+                        request->send(500, "application/json", "{\"error\":\"Unable to open SD card root directory\"}");
+                        return;
+                      }
+
+                      JsonDocument responseJson;
+                      JsonObject responseObject = responseJson.to<JsonObject>();
+                      responseObject["totalBytes"] = SD.totalBytes();
+                      responseObject["usedBytes"] = SD.usedBytes();
+                      JsonArray directories = responseObject["directories"].to<JsonArray>();
+                      JsonArray files = responseObject["files"].to<JsonArray>();
+                      collectSdContent(root, directories, files);
+                      root.close();
+
+                      AsyncResponseStream *response = request->beginResponseStream("application/json");
+                      serializeJsonPretty(responseJson, *response);
+                      request->send(response); });
+
+  asyncWebServer.on("/sd-upload", HTTP_POST, [](AsyncWebServerRequest *request)
+                    {
+                      SdUploadState *upload = static_cast<SdUploadState *>(request->_tempObject);
+                      request->_tempObject = nullptr;
+                      if (!foundSDCard)
+                      {
+                        if (upload)
+                        {
+                          upload->file.close();
+                          delete upload;
+                        }
+                        request->send(503, "text/plain", "SD card is disabled or unavailable");
+                        return;
+                      }
+                      if (!upload)
+                      {
+                        request->send(400, "text/plain", "No file was uploaded");
+                        return;
+                      }
+
+                      upload->file.close();
+                      if (upload->status != 200)
+                      {
+                        if (upload->created)
+                        {
+                          SD.remove(upload->path.c_str());
+                        }
+                        request->send(upload->status, "text/plain",
+                                      upload->errorMessage ? upload->errorMessage : "Upload failed");
+                        delete upload;
+                        return;
+                      }
+
+                      request->send(200, "text/plain", "Upload successful");
+                      delete upload; }, [](AsyncWebServerRequest *request, const String &filename, size_t index, uint8_t *data, size_t len, bool final)
+                    {
+                      SdUploadState *upload = static_cast<SdUploadState *>(request->_tempObject);
+                      if (index == 0)
+                      {
+                        upload = new SdUploadState();
+                        request->_tempObject = upload;
+                        if (!upload)
+                        {
+                          return;
+                        }
+
+                        if (!foundSDCard)
+                        {
+                          upload->status = 503;
+                          upload->errorMessage = "SD card is disabled or unavailable";
+                        }
+                        else if (filename.isEmpty() || filename.indexOf('/') >= 0 ||
+                                 filename.indexOf('\\') >= 0 || filename == "." || filename == "..")
+                        {
+                          upload->status = 400;
+                          upload->errorMessage = "Invalid filename";
+                        }
+                        else
+                        {
+                          String directoryPath = "/";
+                          if (request->hasParam("path"))
+                          {
+                            directoryPath = request->getParam("path")->value();
+                          }
+                          if (!isValidSdPath(directoryPath))
+                          {
+                            upload->status = 400;
+                            upload->errorMessage = "Invalid upload folder";
+                          }
+                          else
+                          {
+                            File directory = SD.open(directoryPath.c_str(), FILE_READ);
+                            if (!directory || !directory.isDirectory())
+                            {
+                              upload->status = 404;
+                              upload->errorMessage = "Upload folder not found";
+                            }
+                            else
+                            {
+                              directory.close();
+                              upload->path = directoryPath == "/" ? "/" + filename : directoryPath + "/" + filename;
+                              if (SD.exists(upload->path.c_str()))
+                              {
+                                upload->status = 409;
+                                upload->errorMessage = "A file with that name already exists";
+                              }
+                              else
+                              {
+                                upload->file = SD.open(upload->path.c_str(), FILE_WRITE);
+                                if (!upload->file || upload->file.isDirectory())
+                                {
+                                  upload->status = 500;
+                                  upload->errorMessage = "Unable to create the file on the SD card";
+                                  upload->file.close();
+                                }
+                                else
+                                {
+                                  upload->created = true;
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+
+                      if (!upload)
+                      {
+                        return;
+                      }
+                      if (upload->status == 200 && len > 0 && upload->file.write(data, len) != len)
+                      {
+                        upload->status = 500;
+                        upload->errorMessage = "Unable to write the complete file to the SD card";
+                      }
+                      if (final)
+                      {
+                        upload->file.close();
+                      } });
+
+  asyncWebServer.on("/sd-delete", HTTP_POST, [](AsyncWebServerRequest *request)
+                    {
+                      if (!foundSDCard)
+                      {
+                        request->send(503, "text/plain", "SD card is disabled or unavailable");
+                        return;
+                      }
+                      if (!request->hasParam("file"))
+                      {
+                        request->send(400, "text/plain", "Missing file path");
+                        return;
+                      }
+
+                      String path = request->getParam("file")->value();
+                      if (!isValidSdPath(path) || path == "/")
+                      {
+                        request->send(400, "text/plain", "Invalid file path");
+                        return;
+                      }
+
+                      File file = SD.open(path.c_str(), FILE_READ);
+                      if (!file || file.isDirectory())
+                      {
+                        if (file)
+                        {
+                          file.close();
+                        }
+                        request->send(404, "text/plain", "File not found");
+                        return;
+                      }
+                      file.close();
+                      if (!SD.remove(path.c_str()))
+                      {
+                        request->send(500, "text/plain", "Unable to delete file");
+                        return;
+                      }
+                      request->send(200, "text/plain", "File deleted"); });
+
+  asyncWebServer.on("/sd-create-folder", HTTP_POST, [](AsyncWebServerRequest *request)
+                    {
+                      if (!foundSDCard)
+                      {
+                        request->send(503, "text/plain", "SD card is disabled or unavailable");
+                        return;
+                      }
+                      if (!request->hasParam("name") || !request->hasParam("path"))
+                      {
+                        request->send(400, "text/plain", "Missing folder name or parent path");
+                        return;
+                      }
+
+                      String name = request->getParam("name")->value();
+                      String parentPath = request->getParam("path")->value();
+                      if (name.isEmpty() || name == "." || name == ".." ||
+                          name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 ||
+                          !isValidSdPath(parentPath))
+                      {
+                        request->send(400, "text/plain", "Invalid folder name or parent path");
+                        return;
+                      }
+
+                      File parent = SD.open(parentPath.c_str(), FILE_READ);
+                      if (!parent || !parent.isDirectory())
+                      {
+                        if (parent)
+                        {
+                          parent.close();
+                        }
+                        request->send(404, "text/plain", "Parent folder not found");
+                        return;
+                      }
+                      parent.close();
+
+                      String folderPath = parentPath == "/" ? "/" + name : parentPath + "/" + name;
+                      if (SD.exists(folderPath.c_str()))
+                      {
+                        request->send(409, "text/plain", "A file or folder with that name already exists");
+                        return;
+                      }
+                      if (!SD.mkdir(folderPath.c_str()))
+                      {
+                        request->send(500, "text/plain", "Unable to create folder on the SD card");
+                        return;
+                      }
+                      request->send(200, "text/plain", "Folder created"); });
+
   asyncWebServer.on("/data.json", HTTP_GET, [](AsyncWebServerRequest *request)
                     {
                       JsonDocument responseJson;
@@ -1257,12 +1700,13 @@ void setup()
                       responseJson["sdk_version"] = ESP.getSdkVersion();
                       responseJson["FreeHeap"] = ESP.getFreeHeap();
                       responseJson["MinFreeHeap"] = ESP.getMinFreeHeap();
+                      responseJson["FlashChipSize"] = ESP.getFlashChipSize();
+                      responseJson["SketchSize"] = ESP.getSketchSize();
                       responseJson["FreeSketchSpace"] = ESP.getFreeSketchSpace();
 #ifdef BOARD_HAS_PSRAM
                       responseJson["FreePsram"] = ESP.getFreePsram();
                       responseJson["MinFreePsram"] = ESP.getMinFreePsram();
 #endif
-
                       // // Approximately 40 bytes per task should be sufficient.
                       // char* buff = (char*)malloc(uxTaskGetNumberOfTasks() * 42);
                       // vTaskList(buff);
@@ -1286,11 +1730,20 @@ void setup()
 
                       responseJson["gmtOffset_sec"] = gmtOffset_sec;
                       responseJson["daylightOffset_sec"] = daylightOffset_sec;
-
+#ifndef USE_ARDUINO_AUDIO_TOOLS
+                      responseJson["VUlevel"] = getAudio().getVUlevel();
+#endif
 #ifdef DACNAME
                       responseJson["DAC"] = DACNAME;
 #endif
-
+                      if (foundSDCard)
+                      {
+                        responseJson["SD"]["cardType"] = SD.cardType();
+                        responseJson["SD"]["cardSize"] = SD.cardSize(); 
+                        responseJson["SD"]["totalBytes"] = SD.totalBytes();
+                        responseJson["SD"]["usedBytes"] = SD.usedBytes();
+                      }
+    
                       responseJson["PIO_ENV"] = PIO_ENV;
                       responseJson["uptime"] = millis();
                       responseJson["resetReason"] = reason;
@@ -1365,6 +1818,26 @@ void setup()
 
 #ifndef DAC2USE_MAX98357A
 #ifndef USE_ARDUINO_AUDIO_TOOLS
+#ifdef DAC2USE_TLV320
+    Serial.println("Configuring TLV320 DAC...");
+    // borrowed from https://github.com/yellobyte/YB-ESP32-S3-DAC/blob/main/examples/PlatformIO/Play-Radio-Station/src/main.cpp
+    // HW reset makes sure DAC chip is reset properly
+    pinMode(TLV_RESET, OUTPUT);
+    digitalWrite(TLV_RESET, LOW);
+    delay(10);
+    digitalWrite(TLV_RESET, HIGH);
+    // TLV320DAC3101 Audio DAC initialization
+    cfg.sample_frequency = 44100.0; // Hz, must be set
+    cfg.dac_gain_left = 5.0;        // dB, defaults to 0dB when not set,
+    cfg.dac_gain_right = 5.0;       // allowed range: -63.5...+24.0 dB
+
+    if (!dac.initDAC(&cfg))
+    {
+      Serial.printf("Failed to initialize DAC: %s\r\n", dac.getLastError().c_str());
+    }
+    setVolume(volume);
+    Serial.println("TLV320 DAC config done!");
+#else  // DAC2USE_TLV320
     Serial.printf("Connect to DAC codec... ");
     while (!dac.begin(IIC_DATA, IIC_CLK))
     {
@@ -1372,6 +1845,7 @@ void setup()
       delay(1000);
     }
     Serial.printf("OK\r\n");
+#endif // DAC2USE_TLV320
 #ifdef DAC2USE_ES8388
     Wire.beginTransmission(ES8388_I2C_ADDRESS);
     Wire.write(ES8388_DACCONTROL2_REGISTER);
@@ -1474,14 +1948,16 @@ void setup()
     {
       outDeci2s.begin();
     }
-#else // USE_ARDUINO_AUDIO_TOOLS
-    // audio.setBufsize(64 * 1024); // buffer size in bytes    
+#else // --> not USE_ARDUINO_AUDIO_TOOLS
+    // audio.setBufsize(64 * 1024); // buffer size in bytes
     getAudio().setAudioTaskCore(0); // 0 or 1 --> running your default setup() and loop() on Core 1 (APP_CPU),
     getAudio().forceMono(FORCE_MONO);
     if (!getAudio().setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT, I2S_MCLK))
     {
       Serial.println("ERROR: Failed to configure I2S output pins");
-    } else {
+    }
+    else
+    {
       Serial.printf("I2S output pins set to: BCLK: %d LRC: %d DOUT: %d MCLK: %d\r\n", I2S_BCLK, I2S_LRC, I2S_DOUT, I2S_MCLK);
     }
     getAudio().setVolume(15); // 0...21
@@ -1537,9 +2013,12 @@ void setup()
       changeStationIndex(realStationNum);
     }
 
-    // finally enable the amp
-    setAmpEnabled(true);
-    Serial.printf("Power amp enable GPIO %d = %d\r\n", GPIO_PA_EN, digitalRead(GPIO_PA_EN));
+    if (GPIO_PA_EN != GPIO_NUM_NC)
+    {
+      // finally enable the amp
+      setAmpEnabled(true);
+      Serial.printf("Power amp enable GPIO %d = %d\r\n", GPIO_PA_EN, digitalRead(GPIO_PA_EN));
+    }
   } // configLoaded
 }
 
@@ -1558,6 +2037,7 @@ void loop()
     copier.copy();
 #else  // USE_ARDUINO_AUDIO_TOOLS
     getAudio().loop();
+    vTaskDelay(1); // needed by ESP32-audioI2S lib
 #endif // USE_ARDUINO_AUDIO_TOOLS
     // button3.loop();
     // button4.loop();
