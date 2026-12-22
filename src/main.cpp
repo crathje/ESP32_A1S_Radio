@@ -11,8 +11,8 @@
 #ifndef USE_ARDUINO_AUDIO_TOOLS
 // #define DAC2USE_ES8388 1
 // #define DAC2USE_AC101 1
-// #define DAC2USE_MAX98357A 1
-#define DAC2USE_TLV320
+#define DAC2USE_MAX98357A 1
+// #define DAC2USE_TLV320
 #endif
 #endif
 #endif
@@ -58,6 +58,7 @@ tlv320_init_config_t cfg;
 #include <LittleFS.h>
 #include <HTTPClient.h>
 #include <SD.h>
+#include <errno.h>
 #include "ff.h"
 #include <time.h>
 // #include <SPIFFS.h>
@@ -108,7 +109,13 @@ char lastPlayedUrl[160];
 char lastPlayedStreamTitle[128];
 char lastPlayedStation[160];
 char lastPlayedStationMetaDataUrl[160];
-unsigned long long nextMetaDataRetrieve = 0;
+char currentSdFilePath[160];
+volatile bool sdPlaybackFinished = false;
+uint32_t playbackPositionSeconds = 0;
+uint32_t playbackDurationSeconds = 0;
+char id3Artist[128];
+char id3Title[128];
+unsigned long nextMetaDataRetrieve = 0;
 
 JsonDocument configJSON;
 // DynamicJsonDocument configJSON(4096);
@@ -125,6 +132,12 @@ struct tm timeinfo;
 
 RTC_NOINIT_ATTR int currentStationNum;
 
+void resetId3Metadata()
+{
+  id3Artist[0] = '\0';
+  id3Title[0] = '\0';
+}
+
 // #include <Button2.h>
 // Button2 button3, button4;
 
@@ -135,10 +148,17 @@ RTC_NOINIT_ATTR int currentStationNum;
 #define SPI_MISO MISO
 #define SPI_SCK SCK
 #else
+#ifdef DAC2USE_MAX98357A
+#define SD_CS SS
+#define SPI_MOSI MOSI
+#define SPI_MISO MISO
+#define SPI_SCK SCK
+#else
 #define SD_CS 13
 #define SPI_MOSI 15
 #define SPI_MISO 2
 #define SPI_SCK 14
+#endif
 #endif
 
 #ifdef DAC2USE_AC101
@@ -460,16 +480,281 @@ bool isValidSdMp3Path(const String &path)
   return isValidSdPath(path) && path != "/" && lowercasePath.endsWith(".mp3");
 }
 
+bool findFirstSdMp3(File &directory, String &path)
+{
+  File entry = directory.openNextFile();
+  while (entry)
+  {
+    String entryPath = entry.path();
+    String filename = entryPath.substring(entryPath.lastIndexOf('/') + 1);
+    filename.toLowerCase();
+    bool found = false;
+    if (!filename.startsWith("."))
+    {
+      if (entry.isDirectory())
+      {
+        found = findFirstSdMp3(entry, path);
+      }
+      else if (isValidSdMp3Path(entryPath))
+      {
+        path = entryPath;
+        found = true;
+      }
+    }
+    entry.close();
+    if (found)
+    {
+      return true;
+    }
+    entry = directory.openNextFile();
+  }
+  return false;
+}
+
+bool startSdPlayback(const String &path);
+
+bool findAdjacentSdMp3(File &directory, const String &currentPath, int direction,
+                       bool &currentFound, bool &searchComplete, String &previousPath, String &adjacentPath)
+{
+  File entry = directory.openNextFile();
+  while (entry)
+  {
+    String entryPath = entry.path();
+    String filename = entryPath.substring(entryPath.lastIndexOf('/') + 1);
+    filename.toLowerCase();
+    bool foundNext = false;
+    if (!filename.startsWith("."))
+    {
+      if (entry.isDirectory())
+      {
+        foundNext = findAdjacentSdMp3(entry, currentPath, direction, currentFound,
+                                      searchComplete, previousPath, adjacentPath);
+      }
+      else if (isValidSdMp3Path(entryPath))
+      {
+        if (direction < 0)
+        {
+          if (entryPath == currentPath)
+          {
+            searchComplete = true;
+            if (!previousPath.isEmpty())
+            {
+              adjacentPath = previousPath;
+              foundNext = true;
+            }
+          }
+          else if (!searchComplete)
+          {
+            previousPath = entryPath;
+          }
+        }
+        else if (currentFound)
+        {
+          adjacentPath = entryPath;
+          foundNext = true;
+        }
+        else if (entryPath == currentPath)
+        {
+          currentFound = true;
+        }
+      }
+    }
+    entry.close();
+    if (foundNext || searchComplete)
+    {
+      return foundNext;
+    }
+    entry = directory.openNextFile();
+  }
+  return false;
+}
+
+bool findAdjacentSdMp3Path(const String &currentPath, int direction, String &adjacentPath)
+{
+  File root = SD.open("/");
+  if (!root || !root.isDirectory())
+  {
+    if (root)
+    {
+      root.close();
+    }
+    Serial.println("Cannot change SD track: unable to open SD card root");
+    return false;
+  }
+
+  bool currentFound = false;
+  bool searchComplete = false;
+  String previousPath;
+  bool foundAdjacent = findAdjacentSdMp3(root, currentPath, direction, currentFound,
+                                         searchComplete, previousPath, adjacentPath);
+  root.close();
+  if (!currentFound)
+  {
+    Serial.printf("Current SD track was not found: %s\r\n", currentPath.c_str());
+  }
+  return foundAdjacent;
+}
+
+void changeSdTrackBy(int64_t direction)
+{
+  if (currentSdFilePath[0] == '\0' || direction == 0)
+  {
+    return;
+  }
+
+  String currentPath = currentSdFilePath;
+  String targetPath = currentPath;
+  while (direction != 0)
+  {
+    String adjacentPath;
+    int step = direction > 0 ? 1 : -1;
+    if (!findAdjacentSdMp3Path(targetPath, step, adjacentPath))
+    {
+      Serial.printf("No %s SD MP3 file\r\n", step > 0 ? "next" : "previous");
+      break;
+    }
+    targetPath = adjacentPath;
+    direction -= step;
+  }
+
+  if (targetPath != currentPath && !startSdPlayback(targetPath))
+  {
+    Serial.printf("Failed to start SD playback: %s\r\n", targetPath.c_str());
+  }
+}
+
+void playNextSdMp3()
+{
+  String nextPath;
+  if (!findAdjacentSdMp3Path(currentSdFilePath, 1, nextPath))
+  {
+    currentSdFilePath[0] = '\0';
+    Serial.println("No next MP3 file on the SD card");
+    return;
+  }
+  if (!startSdPlayback(nextPath))
+  {
+    currentSdFilePath[0] = '\0';
+    Serial.printf("Failed to continue SD playback: %s\r\n", nextPath.c_str());
+  }
+}
+
+bool startSdPlayback(const String &path)
+{
+#ifdef USE_ARDUINO_AUDIO_TOOLS
+  return false;
+#else
+  String playbackPath = path;
+  int extensionStart = playbackPath.length() - 4;
+  playbackPath[extensionStart + 1] = 'm';
+  playbackPath[extensionStart + 2] = 'p';
+  playbackPath[extensionStart + 3] = '3';
+  resetId3Metadata();
+  if (!getAudio().connecttoFS(SD, playbackPath.c_str()))
+  {
+    return false;
+  }
+  snprintf(currentSdFilePath, sizeof(currentSdFilePath), "%s", path.c_str());
+  sdPlaybackFinished = false;
+  playbackPositionSeconds = 0;
+  playbackDurationSeconds = 0;
+  lastPlayedStationMetaDataUrl[0] = 0;
+  nextMetaDataRetrieve = 0;
+  currentStationNum = -1;
+  String filename = path.substring(path.lastIndexOf('/') + 1);
+  String currentPlaying = "SD: " + path;
+  snprintf(lastPlayedUrl, sizeof(lastPlayedUrl), "%s", currentPlaying.c_str());
+  asyncWebSocket.textAll("C\t" + currentPlaying);
+  audio_showstation("SD card");
+  audio_showstreamtitle(filename.c_str());
+  return true;
+#endif
+}
+
+bool playFirstSdMp3()
+{
+  if (!foundSDCard)
+  {
+    Serial.println("Cannot play first SD MP3: SD card is unavailable");
+    return false;
+  }
+
+  File root = SD.open("/");
+  if (!root || !root.isDirectory())
+  {
+    if (root)
+    {
+      root.close();
+    }
+    Serial.println("Cannot play first SD MP3: unable to open SD card root");
+    return false;
+  }
+  String path;
+  bool found = findFirstSdMp3(root, path);
+  root.close();
+  if (!found)
+  {
+    Serial.println("No MP3 files found on the SD card");
+    return false;
+  }
+
+#ifdef USE_ARDUINO_AUDIO_TOOLS
+  Serial.println("SD playback is not supported by the AudioTools backend");
+  return false;
+#else
+  if (!startSdPlayback(path))
+  {
+    Serial.printf("Failed to start SD playback: %s\r\n", path.c_str());
+    return false;
+  }
+  return true;
+#endif
+}
+
 struct SdUploadState
 {
   File file;
   String path;
+  char resumeUrl[sizeof(lastPlayedUrl)];
   const char *errorMessage;
   int status;
   bool created;
 
-  SdUploadState() : errorMessage(nullptr), status(200), created(false) {}
+  SdUploadState() : errorMessage(nullptr), status(200), created(false)
+  {
+    resumeUrl[0] = '\0';
+  }
 };
+
+void playUrl(const char *url);
+
+void stopWebStreamForSdUpload(SdUploadState &upload)
+{
+  if (currentSdFilePath[0] != '\0' || lastPlayedUrl[0] == '\0')
+  {
+    return;
+  }
+
+#ifdef USE_ARDUINO_AUDIO_TOOLS
+  memcpy(upload.resumeUrl, lastPlayedUrl, sizeof(upload.resumeUrl));
+  copier.setActive(false);
+  urlStream.end();
+#else
+  if (getAudio().isRunning())
+  {
+    memcpy(upload.resumeUrl, lastPlayedUrl, sizeof(upload.resumeUrl));
+    getAudio().stopSong();
+  }
+#endif
+}
+
+void resumeWebStreamAfterSdUpload(const char *url)
+{
+  if (url[0] != '\0' && currentSdFilePath[0] == '\0' && strcmp(url, lastPlayedUrl) == 0)
+  {
+    playUrl(url);
+  }
+}
 
 void setAmpEnabled(boolean enable)
 {
@@ -740,9 +1025,10 @@ void getStationMetaDataInfo()
                   time_t currentTime = mktime(&timeinfo);
                   double diffTime = difftime(eventFinish, currentTime);
                   // wintertime matches with   "gmtOffset_sec": 3600,
-                  if (diffTime > 4.0 && diffTime < 10 * 60)
+                  if (diffTime > 0.0 && diffTime < 10 * 60)
                   {
-                    nextMetaDataRetrieve = millis() + ((diffTime + 1) * 1000);
+                    double secondsUntilNextCheck = diffTime > 2.0 ? diffTime - 2.0 : 1.0;
+                    nextMetaDataRetrieve = millis() + static_cast<unsigned long>(secondsUntilNextCheck * 1000.0);
                     Serial.print("ef: ");
                     Serial.print(doc["EventFinish"].as<String>());
                     Serial.print("\tcurr: ");
@@ -750,7 +1036,7 @@ void getStationMetaDataInfo()
                     Serial.print("\tfin: ");
                     Serial.print(eventFinish);
                     Serial.print("\t");
-                    Serial.printf("adjusted nextMetaDataRetrieve: %f to %llu\r\n", diffTime, nextMetaDataRetrieve);
+                    Serial.printf("adjusted nextMetaDataRetrieve: %f to %lu\r\n", diffTime, nextMetaDataRetrieve);
                   }
                   // Serial.println(doc["EventFinish"].as<String>());
                   // Serial.println(diffTime);
@@ -797,9 +1083,14 @@ void getStationMetaDataInfo()
 
 void playUrl(const char *url)
 {
+  currentSdFilePath[0] = '\0';
+  sdPlaybackFinished = false;
+  playbackPositionSeconds = 0;
+  playbackDurationSeconds = 0;
   int oldVol = volume;
   setVolume(0, true);
   // setAmpEnabled(false);
+  resetId3Metadata();
   audio_showstreamtitle("");
   lastPlayedStation[0] = 0;
 
@@ -926,6 +1217,7 @@ void onWebSocketEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsE
     client->text("ASTT\t" + String(lastPlayedStreamTitle));
     client->text("ASTA\t" + String(lastPlayedStation));
     client->text("V\t" + String(volume) + "\t" + String(MAXVOLUME));
+    client->text("TIME\t" + String(playbackPositionSeconds) + "\t" + String(playbackDurationSeconds));
     break;
   case WS_EVT_DISCONNECT:
     // Serial.printf("WebSocket client #%u disconnected\n", client->id());
@@ -937,11 +1229,25 @@ void onWebSocketEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsE
       data[len] = 0;
       if (strcmp((char *)data, "stationdown") == 0)
       {
-        changeStationIndex(currentStationNum - 1);
+        if (currentSdFilePath[0] != '\0')
+        {
+          changeSdTrackBy(-1);
+        }
+        else
+        {
+          changeStationIndex(currentStationNum - 1);
+        }
       }
       else if (strcmp((char *)data, "stationup") == 0)
       {
-        changeStationIndex(currentStationNum + 1);
+        if (currentSdFilePath[0] != '\0')
+        {
+          changeSdTrackBy(1);
+        }
+        else
+        {
+          changeStationIndex(currentStationNum + 1);
+        }
       }
       else if (strcmp((char *)data, "playpause") == 0)
       {
@@ -1253,7 +1559,7 @@ void setup()
     if (ENABLE_SD_CARD)
     {
       SPIClass *spi_onboardSD;
-#ifdef DAC2USE_TLV320
+#if defined(DAC2USE_TLV320) || defined(ARDUINO_YB_ESP32S3_AMP_V3)
       spi_onboardSD = new SPIClass(FSPI);
 #else
       spi_onboardSD = new SPIClass(SPI);
@@ -1263,16 +1569,30 @@ void setup()
       pinMode(SD_CS, OUTPUT);
       digitalWrite(SD_CS, HIGH);
       spi_onboardSD->begin(SPI_SCK, SPI_MISO, SPI_MOSI);
-      spi_onboardSD->setFrequency(1000000);
+      spi_onboardSD->setFrequency(4 * (uint32_t)1000000);
 
       Serial.println(F("===== SD CARD INFO ====="));
-      foundSDCard = SD.begin(SD_CS, *spi_onboardSD);
+      foundSDCard = SD.begin(SD_CS, *spi_onboardSD, 4 * 1000000);
       if (foundSDCard)
       {
         Serial.printf_P(PSTR("cardType:   %d\r\n"), SD.cardType());
         Serial.printf_P(PSTR("cardSize:   %lld\r\n"), SD.cardSize());
         Serial.printf_P(PSTR("totalBytes: %lld\r\n"), SD.totalBytes());
         Serial.printf_P(PSTR("usedBytes:  %lld\r\n"), SD.usedBytes());
+        if (foundSSD1306Display)
+        {
+          // display_ssd1306->clearDisplay();
+          // display_ssd1306->display();
+          display_ssd1306->setTextColor(WHITE);
+          display_ssd1306->setTextSize(1);
+          display_ssd1306->setCursor(0, _screen_height - 16);
+          uint32_t cardSizeMiB = static_cast<uint32_t>(SD.cardSize() >> 20);
+          uint32_t cardSizeGb = (cardSizeMiB * 1000UL + 476837UL) / 953674UL;
+          display_ssd1306->print("SD Found: ");
+          display_ssd1306->print(cardSizeGb);
+          display_ssd1306->println(" GB");
+          display_ssd1306->display();
+        }
       }
       else
       {
@@ -1408,25 +1728,11 @@ void setup()
 #ifdef USE_ARDUINO_AUDIO_TOOLS
                       request->send(501, "text/plain", "SD playback is not supported by the AudioTools backend");
 #else
-                      String playbackPath = path;
-                      int extensionStart = playbackPath.length() - 4;
-                      playbackPath[extensionStart + 1] = 'm';
-                      playbackPath[extensionStart + 2] = 'p';
-                      playbackPath[extensionStart + 3] = '3';
-                      if (!getAudio().connecttoFS(SD, playbackPath.c_str()))
+                      if (!startSdPlayback(path))
                       {
                         request->send(500, "text/plain", "Failed to start SD playback");
                         return;
                       }
-                      lastPlayedStationMetaDataUrl[0] = 0;
-                      nextMetaDataRetrieve = 0;
-                      currentStationNum = -1;
-                      String filename = path.substring(path.lastIndexOf('/') + 1);
-                      String currentPlaying = "SD: " + path;
-                      snprintf(lastPlayedUrl, sizeof(lastPlayedUrl), "%s", currentPlaying.c_str());
-                      asyncWebSocket.textAll("C\t" + currentPlaying);
-                      audio_showstation("SD card");
-                      audio_showstreamtitle(filename.c_str());
                       request->send(200, "text/plain", "OK");
 #endif
                     });
@@ -1494,12 +1800,15 @@ void setup()
                       request->_tempObject = nullptr;
                       if (!foundSDCard)
                       {
+                        char resumeUrl[sizeof(lastPlayedUrl)] = {0};
                         if (upload)
                         {
                           upload->file.close();
+                          memcpy(resumeUrl, upload->resumeUrl, sizeof(resumeUrl));
                           delete upload;
                         }
                         request->send(503, "text/plain", "SD card is disabled or unavailable");
+                        resumeWebStreamAfterSdUpload(resumeUrl);
                         return;
                       }
                       if (!upload)
@@ -1517,12 +1826,15 @@ void setup()
                         }
                         request->send(upload->status, "text/plain",
                                       upload->errorMessage ? upload->errorMessage : "Upload failed");
+                        resumeWebStreamAfterSdUpload(upload->resumeUrl);
                         delete upload;
                         return;
                       }
 
                       request->send(200, "text/plain", "Upload successful");
-                      delete upload; }, [](AsyncWebServerRequest *request, const String &filename, size_t index, uint8_t *data, size_t len, bool final)
+                      resumeWebStreamAfterSdUpload(upload->resumeUrl);
+                      delete upload;
+                    }, [](AsyncWebServerRequest *request, const String &filename, size_t index, uint8_t *data, size_t len, bool final)
                     {
                       SdUploadState *upload = static_cast<SdUploadState *>(request->_tempObject);
                       if (index == 0)
@@ -1586,6 +1898,7 @@ void setup()
                                 else
                                 {
                                   upload->created = true;
+                                  stopWebStreamForSdUpload(*upload);
                                 }
                               }
                             }
@@ -1597,8 +1910,24 @@ void setup()
                       {
                         return;
                       }
-                      if (upload->status == 200 && len > 0 && upload->file.write(data, len) != len)
+                      errno = 0;
+                      int writeError = 0;
+                      size_t written = 0;
+                      while (upload->status == 200 && written < len)
                       {
+                        size_t bytesWritten = upload->file.write(data + written, len - written);
+                        if (bytesWritten == 0)
+                        {
+                          writeError = errno;
+                          break;
+                        }
+                        written += bytesWritten;
+                      }
+                      if (upload->status == 200 && written != len)
+                      {
+                        Serial.printf("SD upload write failed: %s, offset=%u, requested=%u, written=%u, errno=%d\r\n",
+                                      upload->path.c_str(), static_cast<unsigned int>(index),
+                                      static_cast<unsigned int>(len), static_cast<unsigned int>(written), writeError);
                         upload->status = 500;
                         upload->errorMessage = "Unable to write the complete file to the SD card";
                       }
@@ -2043,6 +2372,23 @@ void loop()
     copier.copy();
 #else  // USE_ARDUINO_AUDIO_TOOLS
     getAudio().loop();
+    static unsigned long nextPlaybackTimeUpdate = 0;
+    unsigned long now = millis();
+    if (now - nextPlaybackTimeUpdate >= 1000)
+    {
+      nextPlaybackTimeUpdate = now;
+      playbackPositionSeconds = getAudio().getAudioCurrentTime();
+      playbackDurationSeconds = getAudio().getAudioFileDuration();
+      asyncWebSocket.textAll("TIME\t" + String(playbackPositionSeconds) + "\t" + String(playbackDurationSeconds));
+    }
+    if (sdPlaybackFinished)
+    {
+      sdPlaybackFinished = false;
+      if (currentSdFilePath[0] != '\0')
+      {
+        playNextSdMp3();
+      }
+    }
     vTaskDelay(1); // needed by ESP32-audioI2S lib
 #endif // USE_ARDUINO_AUDIO_TOOLS
     // button3.loop();
@@ -2107,7 +2453,7 @@ void loop()
       }
     }
 
-    if (nextMetaDataRetrieve && (nextMetaDataRetrieve < millis()))
+    if (nextMetaDataRetrieve && (long)(millis() - nextMetaDataRetrieve) >= 0)
     {
       nextMetaDataRetrieve = millis() + 30000;
       getStationMetaDataInfo();
@@ -2128,12 +2474,75 @@ void loop()
         rotaryEncoder.clearCount();
         if (rotaryPressed)
         {
-          changeStationIndex(currentStationNum + val);
+          if (currentSdFilePath[0] != '\0')
+          {
+            changeSdTrackBy(val);
+          }
+          else
+          {
+            changeStationIndex(currentStationNum + val);
+          }
         }
         else
         {
           setVolume(volume + val);
         }
+      }
+    }
+
+    if (ROTARY_ENCODER_BUTTON_PIN != GPIO_NUM_NC)
+    {
+      static bool buttonReading = HIGH;
+      static bool buttonStableState = HIGH;
+      static unsigned long buttonLastChange = 0;
+      static unsigned long firstClickAt = 0;
+      static bool firstClickPending = false;
+      static bool rotaryStartedSdPlayback = false;
+      static char previousStationUrl[sizeof(lastPlayedUrl)];
+      const unsigned long debounceMs = 30;
+      const unsigned long doubleClickMs = 500;
+      bool reading = digitalRead(ROTARY_ENCODER_BUTTON_PIN);
+      unsigned long now = millis();
+
+      if (reading != buttonReading)
+      {
+        buttonReading = reading;
+        buttonLastChange = now;
+      }
+      if (now - buttonLastChange >= debounceMs && buttonStableState != buttonReading)
+      {
+        buttonStableState = buttonReading;
+        if (buttonStableState == LOW)
+        {
+          if (firstClickPending && now - firstClickAt <= doubleClickMs)
+          {
+            firstClickPending = false;
+            if (rotaryStartedSdPlayback)
+            {
+              rotaryStartedSdPlayback = false;
+              playUrl(previousStationUrl);
+            }
+            else
+            {
+              bool hasPreviousStation = lastPlayedUrl[0] &&
+                                        strncmp(lastPlayedUrl, "SD: ", 4) != 0;
+              if (hasPreviousStation)
+              {
+                snprintf(previousStationUrl, sizeof(previousStationUrl), "%s", lastPlayedUrl);
+              }
+              rotaryStartedSdPlayback = playFirstSdMp3() && hasPreviousStation;
+            }
+          }
+          else
+          {
+            firstClickPending = true;
+            firstClickAt = now;
+          }
+        }
+      }
+      if (firstClickPending && now - firstClickAt > doubleClickMs)
+      {
+        firstClickPending = false;
       }
     }
   }
@@ -2224,12 +2633,48 @@ void audio_id3data(const char *info)
   Serial.println(info);
 
   asyncWebSocket.textAll("AID3\t" + String(info));
+
+  const char *value = nullptr;
+  char *destination = nullptr;
+  size_t destinationSize = 0;
+  if (strncmp(info, "Artist:", 7) == 0)
+  {
+    value = info + 7;
+    destination = id3Artist;
+    destinationSize = sizeof(id3Artist);
+  }
+  else if (strncmp(info, "Title:", 6) == 0)
+  {
+    value = info + 6;
+    destination = id3Title;
+    destinationSize = sizeof(id3Title);
+  }
+
+  if (value != nullptr)
+  {
+    while (*value == ' ' || *value == '\t')
+    {
+      value++;
+    }
+    snprintf(destination, destinationSize, "%s", value);
+
+    if (id3Artist[0] != '\0' && id3Title[0] != '\0')
+    {
+      char streamTitle[sizeof(lastPlayedStreamTitle)];
+      snprintf(streamTitle, sizeof(streamTitle), "%s - %s", id3Artist, id3Title);
+      audio_showstreamtitle(streamTitle);
+    }
+  }
 }
 void audio_eof_mp3(const char *info)
 { // end of file
   Serial.printf("eof_mp3 %s\r\n", info);
 
   asyncWebSocket.textAll("AEM3\t" + String(info));
+  if (currentSdFilePath[0] != '\0')
+  {
+    sdPlaybackFinished = true;
+  }
 }
 void audio_showstation(const char *info)
 {

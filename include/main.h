@@ -65,6 +65,30 @@ const char index_html[] PROGMEM = R"rawliteral(
             return (number - inMin) * (outMax - outMin) / (inMax - inMin) + outMin;
         }
 
+        function formatPlaybackTime(totalSeconds) {
+            var hours = Math.floor(totalSeconds / 3600)
+            var minutes = Math.floor((totalSeconds % 3600) / 60)
+            var seconds = totalSeconds % 60
+            if (hours > 0) {
+                return hours + ':' + String(minutes).padStart(2, '0') + ':' + String(seconds).padStart(2, '0')
+            }
+            return minutes + ':' + String(seconds).padStart(2, '0')
+        }
+
+        function updatePlaybackTime(position, duration) {
+            position = Number.isFinite(position) ? Math.max(0, Math.floor(position)) : 0
+            duration = Number.isFinite(duration) ? Math.max(0, Math.floor(duration)) : 0
+            document.getElementById('playback-position').textContent = formatPlaybackTime(position)
+            document.getElementById('playback-duration').textContent = duration > 0
+                ? formatPlaybackTime(duration)
+                : '--:--'
+            var progress = document.getElementById('playback-progress')
+            progress.max = duration > 0 ? duration : 1
+            progress.value = duration > 0 ? Math.min(position, duration) : 0
+            progress.setAttribute('aria-valuetext', formatPlaybackTime(position) + ' of '
+                + (duration > 0 ? formatPlaybackTime(duration) : 'unknown'))
+        }
+
         websocket = new WebSocket('ws://' + host + '/ws');
         // websocket.onopen    = onOpen;
         // websocket.onclose   = onClose;
@@ -82,6 +106,7 @@ const char index_html[] PROGMEM = R"rawliteral(
                         document.getElementById('currentPlaying').innerHTML = payload
                         document.getElementById('station').innerHTML = '&#x2047;'
                         document.getElementById('streamInfo').innerHTML = '&#x2047;'
+                        updatePlaybackTime(0, 0)
                         document.title = '???' + document.title.substring(document.title.lastIndexOf(' - '))
                         highlightStation()
                         break
@@ -106,6 +131,9 @@ const char index_html[] PROGMEM = R"rawliteral(
                             document.getElementById('streamInfo').textContent = payload
                             document.title = payload + document.title.substring(document.title.lastIndexOf(' - '))
                         }
+                        break
+                    case 'TIME':
+                        updatePlaybackTime(Number(splitted[1]), Number(splitted[2]))
                         break
                     default:
                         // console.debug("unhandled websocket:", event.data)
@@ -489,6 +517,12 @@ const char index_html[] PROGMEM = R"rawliteral(
             <div id="station" class="smalllcd"></div>
             <div id="currentPlaying" class="smalllcd"></div>
         </div>
+        <div class="playback-time">
+            <span id="playback-position">0:00</span>
+            <progress id="playback-progress" max="1" value="0" role="progressbar"
+                aria-label="Track playback progress" aria-valuetext="0:00 of unknown"></progress>
+            <span id="playback-duration">--:--</span>
+        </div>
         <div class="volume-section">
             <span>VOL</span>
             <div class="volume-control">
@@ -557,7 +591,7 @@ const char index_html[] PROGMEM = R"rawliteral(
 
 #define _DEFAULT_GPIO_SPDIFF_OUTPUT 12
 // YB-ESP32-S3-AMP
-// "IIC_EXTERNAL_CLK": 10,
+// "IIC_EXTERNAL_CLK": 10, // beware this might be used for CS on the YB-ESP32-S3-AMP board, so use e.g. 14 instead
 // "IIC_EXTERNAL_DATA": 9,
 // "ROTARY_ENCODER_A_CLK_PIN": 8,
 // "ROTARY_ENCODER_B_DT_PIN": 4,
